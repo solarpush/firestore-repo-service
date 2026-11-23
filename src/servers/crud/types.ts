@@ -48,20 +48,34 @@ export interface OpenAPISpecOptions {
  * @internal
  */
 export type RepoModelType<TRepo> =
-  TRepo extends ConfiguredRepository<infer C>
-    ? C extends RepositoryConfig<
-    infer T,
-    any,
-    any,
-    any,
-    any,
-    any,
-    any,
-    any,
-    any,
-    any,
-    any
+  TRepo extends ConfiguredRepository<
+    infer C extends RepositoryConfig<
+      any,
+      any,
+      any,
+      any,
+      any,
+      any,
+      any,
+      any,
+      any,
+      any,
+      any
+    >
   >
+    ? C extends RepositoryConfig<
+        infer T,
+        any,
+        any,
+        any,
+        any,
+        any,
+        any,
+        any,
+        any,
+        any,
+        any
+      >
       ? T
       : never
     : never;
@@ -72,7 +86,21 @@ export type RepoModelType<TRepo> =
  * @internal
  */
 export type RepoSystemKeys<TRepo> =
-  TRepo extends ConfiguredRepository<infer C>
+  TRepo extends ConfiguredRepository<
+    infer C extends RepositoryConfig<
+      any,
+      any,
+      any,
+      any,
+      any,
+      any,
+      any,
+      any,
+      any,
+      any,
+      any
+    >
+  >
     ? C extends RepositoryConfig<
         any,
         any,

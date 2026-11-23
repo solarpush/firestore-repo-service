@@ -24,6 +24,7 @@ plugin({
 const {
   createRepositoryConfig,
   createRepositoryMapping,
+  buildRepositoryRelations,
   createServers,
   createActorResolver,
   defaultActorResolver,
@@ -524,7 +525,7 @@ describe("Shadow injection across write methods & automatic stripOnRead", () => 
     // 7. bulk.set & bulk.update
     await withActor({ userId: "bulk-user", userEmail: "bulk@ex.com" }, async () => {
       await repos.workshops.bulk.set([
-        { docRef: db.collection("workshops").doc("w-bulk"), data: { docId: "w-bulk", title: "Bulk", status: "draft" } },
+        { docRef: db.collection("workshops").doc("w-bulk"), data: { title: "Bulk", status: "draft" } },
       ]);
       await repos.workshops.bulk.update([
         { docRef: db.collection("workshops").doc("w-bulk"), data: { status: "live" } },
@@ -1324,8 +1325,8 @@ describe('Custom history entries (operation: "custom" & recordCustom)', () => {
           method: "post",
           path: "/workshops/:id/invoice",
           handler: async ({ c }) => {
-            const id = c.req.param("id");
-            const recorded = await repos.workshops.history!.recordCustom(id, {
+            const id = c.req.param("id")!;
+            const recorded = await repos.workshops.history.recordCustom(id, {
               key: "invoice_cancel_manually",
               title: "Annulation de la facture",
               description: "Facture annulée depuis l'API",
@@ -1368,9 +1369,98 @@ describe('Custom history entries (operation: "custom" & recordCustom)', () => {
 
     // When onBeforeWrite returns null, recordCustom returns null
     dropNext = true;
-    const dropped = await repos.workshops.history!.recordCustom("w-9", {
+    const dropped = await repos.workshops.history.recordCustom("w-9", {
       title: "Dropped",
     });
     expect(dropped).toBeNull();
+  });
+
+  test("compile-time typing: history is required when enabled: true, absent when disabled/omitted, and preserves servers typing", () => {
+    const { db } = createMockDb();
+    const UserSchema = z.object({ docId: z.string(), name: z.string() });
+    const PostSchema = z.object({
+      docId: z.string(),
+      userId: z.string(),
+      title: z.string(),
+    });
+
+    const baseMapping = {
+      users: createRepositoryConfig(UserSchema)({
+        path: "users",
+        isGroup: false,
+        foreignKeys: ["docId"] as const,
+        queryKeys: [] as const,
+        documentKey: "docId",
+      }),
+      posts: createRepositoryConfig(PostSchema)({
+        path: "posts",
+        isGroup: false,
+        foreignKeys: ["docId"] as const,
+        queryKeys: ["userId"] as const,
+        documentKey: "docId",
+        history: { enabled: true },
+      }),
+      disabledPosts: createRepositoryConfig(PostSchema)({
+        path: "disabledPosts",
+        isGroup: false,
+        foreignKeys: ["docId"] as const,
+        queryKeys: [] as const,
+        documentKey: "docId",
+        history: { enabled: false },
+      }),
+      dynamicPosts: createRepositoryConfig(PostSchema)({
+        path: "dynamicPosts",
+        isGroup: false,
+        foreignKeys: ["docId"] as const,
+        queryKeys: [] as const,
+        documentKey: "docId",
+        history: { enabled: Boolean(Math.random() > 2) },
+      }),
+    };
+
+    const withRelations = buildRepositoryRelations(baseMapping, {
+      posts: {
+        userId: { repo: "users", key: "docId", type: "one" as const },
+      },
+    });
+
+    const repos = createRepositoryMapping(() => db, withRelations);
+
+    // 1. enabled: true -> history is guaranteed non-undefined (no `!` or `?.` needed!)
+    expect(typeof repos.posts.history.recordCustom).toBe("function");
+    expect(typeof repos.posts.history.list).toBe("function");
+
+    // 2. history omitted or enabled: false -> history property does NOT exist at type level
+    // @ts-expect-error — users has no history configured
+    const _noUsersHistory = repos.users.history;
+    // @ts-expect-error — disabledPosts has history.enabled: false
+    const _noDisabledHistory = repos.disabledPosts.history;
+    expect(_noUsersHistory).toBeUndefined();
+    expect(_noDisabledHistory).toBeUndefined();
+
+    // 3. dynamic boolean -> history is optional (requires `?.`)
+    const _mustCheckDynamic = () =>
+      // @ts-expect-error — dynamicPosts.history may be undefined
+      repos.dynamicPosts.history.list;
+    expect(typeof _mustCheckDynamic).toBe("function");
+    expect(repos.dynamicPosts.history?.list).toBeUndefined();
+
+    // 4. ConfiguredRepository<any> + createServers() + fieldsConfig type inference still work
+    const servers = createServers(repos);
+    const crud = servers.crud({
+      basePath: "/api",
+      repos: {
+        users: {
+          path: "users",
+          fieldsConfig: { name: ["create", "mutable"] },
+        },
+        posts: {
+          path: "posts",
+          fieldsConfig: { title: ["create", "mutable"] },
+          allowedIncludes: ["userId"],
+        },
+      },
+    });
+    expect(typeof crud).toBe("function");
   });
 });
