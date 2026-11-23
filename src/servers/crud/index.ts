@@ -75,12 +75,21 @@ export function createCrudServer<
       }
     }
 
+    const baseSystemKeys: string[] = (cfg.repo as any)._systemKeys ?? [
+      cfg.documentKey ?? "docId",
+    ];
+    const historyIdentityKeys: string[] =
+      (cfg.repo as any)._historyIdentityKeys ?? [];
+    const systemKeys = Array.from(
+      new Set([...baseSystemKeys, ...historyIdentityKeys]),
+    );
+
     const entry: CrudRepoEntry = {
       name,
       path: cfg.path,
       repo: cfg.repo,
       schema: resolvedSchema,
-      systemKeys: (cfg.repo as any)._systemKeys ?? [cfg.documentKey ?? "docId"],
+      systemKeys,
       documentKey: cfg.documentKey ?? "docId",
       pathKey: (cfg.repo as any)._pathKey ?? undefined,
       isGroup: !!(cfg.repo as any)._isGroup,
@@ -192,7 +201,8 @@ export function createCrudServer<
         if (c.req.method === "OPTIONS") {
           return c.text("", 204 as any, {
             "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+            "Access-Control-Allow-Headers":
+              "Content-Type, Authorization, X-History-Reason, X-History-Comment",
             "Access-Control-Max-Age": "86400",
             "Access-Control-Allow-Origin": "*",
             "Access-Control-Allow-Credentials": "true",

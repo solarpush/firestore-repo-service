@@ -12,6 +12,7 @@ import type { z, ZodError } from "zod";
 import type { Context, Env, MiddlewareHandler } from "hono";
 import type { AnyServicesContainer } from "./services";
 import type { DocsAuthExtension } from "./docs-auth";
+import type { ActorResolverOption } from "../../shared/actor-context";
 
 export type HttpMethod = "get" | "post" | "put" | "patch" | "delete";
 
@@ -591,4 +592,12 @@ export interface HonoServerOptions<TEnv extends Env = Env> {
    * project — declare it once and pass it to {@link createApiRegistry}.
    */
   services?: AnyServicesContainer;
+
+  /**
+   * Optional resolver (function or declarative field config) used to extract
+   * the authenticated actor from the Hono `Context` for automatic history
+   * shadow metadata injection. Defaults to {@link defaultActorResolver}
+   * (`c.get("user") ?? c.get("docsUser")`).
+   */
+  actorResolver?: ActorResolverOption;
 }

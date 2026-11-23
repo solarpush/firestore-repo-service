@@ -1,4 +1,6 @@
 import type { Firestore, WriteBatch } from "firebase-admin/firestore";
+import { injectHistoryMeta } from "../history/inject";
+import type { HistoryConfigForModel } from "../history/types";
 
 /**
  * Creates batch operation methods for atomic writes (max 500 operations).
@@ -55,6 +57,7 @@ export function createBatchMethods(
   pathKey?: string,
   createdKey?: string,
   updatedKey?: string,
+  historyConfig?: HistoryConfigForModel<any>,
 ) {
   const now = () => new Date();
 
@@ -78,7 +81,7 @@ export function createBatchMethods(
 
           const docRef = documentRef(...pathArgs);
 
-          // Auto-populate documentKey, pathKey, createdKey and updatedKey
+          // Auto-populate documentKey, pathKey, createdKey, updatedKey, and shadow history meta
           const enrichedData = { ...data };
           // Use the last pathArg as documentKey (for subcollections, first args are parent IDs)
           const docIdValue = pathArgs[pathArgs.length - 1];
@@ -94,6 +97,7 @@ export function createBatchMethods(
           if (updatedKey) {
             enrichedData[updatedKey] = now();
           }
+          injectHistoryMeta(enrichedData, historyConfig);
 
           batch.set(docRef, enrichedData, mergeOption);
         },
@@ -102,11 +106,12 @@ export function createBatchMethods(
           const pathArgs = args;
           const docRef = documentRef(...pathArgs);
 
-          // Auto-set updatedKey
+          // Auto-set updatedKey and shadow history meta
           const enrichedData = { ...data };
           if (updatedKey) {
             enrichedData[updatedKey] = now();
           }
+          injectHistoryMeta(enrichedData, historyConfig);
 
           batch.update(docRef, enrichedData);
         },

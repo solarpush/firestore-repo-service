@@ -5,6 +5,7 @@ import type {
   Query,
   QuerySnapshot,
 } from "firebase-admin/firestore";
+import { stripHistoryShadowField } from "../history/inject";
 import { maybeNormalize } from "../shared/date-config";
 import type { GetOptions } from "../shared/types";
 import { capitalize, chunkArray } from "../shared/utils";
@@ -59,6 +60,7 @@ export function createGetMethods<T>(
   actualCollection: CollectionReference | null,
   documentRef: (...args: any[]) => DocumentReference,
   documentKey: string,
+  stripShadowKey: string | null = null,
 ) {
   const getMethods: any = {};
 
@@ -86,7 +88,10 @@ export function createGetMethods<T>(
       const snapshot: QuerySnapshot = await q.get();
 
       snapshot.forEach((doc) => {
-        const data = maybeNormalize(doc.data()) as T;
+        const data = stripHistoryShadowField(
+          maybeNormalize(doc.data()),
+          stripShadowKey,
+        ) as T;
         results.push(options.returnDoc ? { data, doc } : data);
       });
     }
@@ -126,7 +131,10 @@ export function createGetMethods<T>(
           const docRef = documentRef(...args);
           const doc = await docRef.get();
           if (!doc.exists) return null;
-          const data = maybeNormalize(doc.data()) as T;
+          const data = stripHistoryShadowField(
+            maybeNormalize(doc.data()),
+            stripShadowKey,
+          ) as T;
           return options.returnDoc ? { data, doc } : data;
         }
       }
@@ -147,7 +155,10 @@ export function createGetMethods<T>(
       if (snapshot.empty) return null;
       const doc = snapshot.docs[0];
       if (!doc) return null;
-      const data = maybeNormalize(doc.data()) as T;
+      const data = stripHistoryShadowField(
+        maybeNormalize(doc.data()),
+        stripShadowKey,
+      ) as T;
       return options.returnDoc ? { data, doc } : data;
     };
   });

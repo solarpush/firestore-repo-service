@@ -1,4 +1,10 @@
 import type { CollectionReference } from "firebase-admin/firestore";
+import {
+  getHistoryShadowKey,
+  injectHistoryMeta,
+  stripHistoryShadowField,
+} from "../history/inject";
+import type { HistoryConfigForModel } from "../history/types";
 import { maybeNormalize } from "../shared/date-config";
 import {
   extractPathArgsFromDoc,
@@ -77,8 +83,10 @@ export function createCrudMethods<T>(
   updatedKey?: string,
   parentKeys: string[] = [],
   documentPathTemplate?: string | null,
+  historyConfig?: HistoryConfigForModel<any>,
 ) {
   const now = () => new Date();
+  const stripShadowKey = getHistoryShadowKey(historyConfig);
 
   // Create - adds a new document, optionally with a provided document key
   const create = async (...args: any[]): Promise<T> => {
@@ -95,7 +103,7 @@ export function createCrudMethods<T>(
     const hasProvidedDocId =
       typeof data[documentKey] === "string" && data[documentKey].trim() !== "";
 
-    // Auto-set createdKey and updatedKey
+    // Auto-set createdKey, updatedKey, and shadow history meta
     const enrichedData = { ...data };
     if (createdKey && enrichedData[createdKey] === undefined) {
       enrichedData[createdKey] = now();
@@ -103,6 +111,7 @@ export function createCrudMethods<T>(
     if (updatedKey) {
       enrichedData[updatedKey] = now();
     }
+    injectHistoryMeta(enrichedData, historyConfig);
 
     if (actualCollection && explicitParentArgs.length === 0) {
       // If documentKey is provided in data, use set() with that ID
@@ -225,10 +234,16 @@ export function createCrudMethods<T>(
         typeof createdDoc?.data === "function"
           ? createdDoc.data()
           : enrichedData;
-      return maybeNormalize(rawData ?? enrichedData) as T;
+      return stripHistoryShadowField(
+        maybeNormalize(rawData ?? enrichedData),
+        stripShadowKey,
+      ) as T;
     }
 
-    return maybeNormalize(enrichedData) as T;
+    return stripHistoryShadowField(
+      maybeNormalize(enrichedData),
+      stripShadowKey,
+    ) as T;
   };
 
   // Set - creates or replaces a document
@@ -253,6 +268,8 @@ export function createCrudMethods<T>(
       enrichedData[updatedKey] = now();
     }
 
+    injectHistoryMeta(enrichedData, historyConfig);
+
     const docRef = documentRef(...pathArgs);
 
     // Inject documentKey (last segment of the path args) and pathKey — same
@@ -273,10 +290,16 @@ export function createCrudMethods<T>(
         typeof setDocument?.data === "function"
           ? setDocument.data()
           : enrichedData;
-      return maybeNormalize(rawData ?? enrichedData) as T;
+      return stripHistoryShadowField(
+        maybeNormalize(rawData ?? enrichedData),
+        stripShadowKey,
+      ) as T;
     }
 
-    return maybeNormalize(enrichedData) as T;
+    return stripHistoryShadowField(
+      maybeNormalize(enrichedData),
+      stripShadowKey,
+    ) as T;
   };
 
   // Update - updates a document and returns the merged object
@@ -284,17 +307,21 @@ export function createCrudMethods<T>(
     const data = args.pop();
     const pathArgs = args;
 
-    // Auto-set updatedKey
+    // Auto-set updatedKey and shadow history meta
     const enrichedData = { ...data };
     if (updatedKey) {
       enrichedData[updatedKey] = now();
     }
+    injectHistoryMeta(enrichedData, historyConfig);
 
     const docRef = documentRef(...pathArgs);
     await docRef.update(enrichedData);
 
     const updatedDoc = await docRef.get();
-    return maybeNormalize(updatedDoc.data()) as T;
+    return stripHistoryShadowField(
+      maybeNormalize(updatedDoc.data()),
+      stripShadowKey,
+    ) as T;
   };
 
   // Delete - removes a document

@@ -77,6 +77,30 @@ export {
 } from "./shared/date-config";
 export type { DateHandlingMode } from "./shared/date-config";
 
+// Actor context & history shadow metadata
+export {
+  createActorContextMiddleware,
+  createActorResolver,
+  defaultActorResolver,
+  getCurrentActor,
+  setRequestActorMeta,
+  withActor,
+} from "./shared/actor-context";
+export type {
+  ActorResolver,
+  ActorResolverFieldConfig,
+  ActorResolverOption,
+  HistoryActor,
+} from "./shared/actor-context";
+export { DEFAULT_HISTORY_SHADOW_KEY } from "./history/types";
+export type {
+  HistoryCustomData,
+  HistoryCustomInput,
+  HistoryFallbackActor,
+  HistoryShadowConfig,
+  HistoryShadowFieldsConfig,
+} from "./history/types";
+
 // ============================================
 // Imports for internal use
 // ============================================

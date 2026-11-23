@@ -6,6 +6,7 @@ import {
   type PaginationResult,
 } from "../pagination";
 import { buildAndExecuteQuery } from "../query-builder";
+import { stripHistoryShadowField } from "../history/inject";
 import { maybeNormalize } from "../shared/date-config";
 import type {
   QueryOptions,
@@ -88,8 +89,11 @@ export function createQueryMethods<T>(
   queryKeys: readonly string[],
   relationalKeys?: Record<string, RelationConfig>,
   allRepositories?: Record<string, any>,
+  stripShadowKey: string | null = null,
 ) {
   const queryMethods: any = {};
+  const mapDoc = (raw: unknown): T =>
+    stripHistoryShadowField(maybeNormalize(raw), stripShadowKey) as T;
 
   /**
    * Resolve included relations for a list of documents (parallel per document,
@@ -179,20 +183,20 @@ export function createQueryMethods<T>(
         collectionRef,
         mergedOptions,
       );
-      return snapshot.docs.map((doc) => maybeNormalize(doc.data()) as T);
+      return snapshot.docs.map((doc) => mapDoc(doc.data()));
     };
   });
 
   // Generic query.by — full orWhere support via buildAndExecuteQuery
   queryMethods.by = async (options: QueryOptions<T>): Promise<T[]> => {
     const snapshot = await buildAndExecuteQuery<T>(collectionRef, options);
-    return snapshot.docs.map((doc) => maybeNormalize(doc.data()) as T);
+    return snapshot.docs.map((doc) => mapDoc(doc.data()));
   };
 
   // getAll — full orWhere support via buildAndExecuteQuery
   queryMethods.getAll = async (options: QueryOptions<T> = {}): Promise<T[]> => {
     const snapshot = await buildAndExecuteQuery<T>(collectionRef, options);
-    return snapshot.docs.map((doc) => maybeNormalize(doc.data()) as T);
+    return snapshot.docs.map((doc) => mapDoc(doc.data()));
   };
 
   // onSnapshot — real-time listener (orWhere not supported by Firestore SDK real-time)
@@ -203,7 +207,7 @@ export function createQueryMethods<T>(
   ): (() => void) => {
     const q = applyQueryOptions(collectionRef, options);
     return q.onSnapshot((snapshot) => {
-      onNext(snapshot.docs.map((doc) => maybeNormalize(doc.data()) as T));
+      onNext(snapshot.docs.map((doc) => mapDoc(doc.data())));
     }, onError);
   };
 
@@ -215,10 +219,18 @@ export function createQueryMethods<T>(
     | PaginationResult<T & { populated: Record<string, any> }>
   > => {
     const { include, ...paginationOptions } = options;
-    const result = await executePaginatedQuery<T>(
+    const rawResult = await executePaginatedQuery<T>(
       collectionRef,
       paginationOptions,
     );
+    const result = stripShadowKey
+      ? {
+          ...rawResult,
+          data: rawResult.data.map((d) =>
+            stripHistoryShadowField(d, stripShadowKey),
+          ),
+        }
+      : rawResult;
 
     if (include && include.length > 0) {
       const populatedData = await populateDocuments(result.data, include);
@@ -240,10 +252,18 @@ export function createQueryMethods<T>(
     unknown
   > {
     const { include, ...paginationOptions } = options;
-    for await (const page of createPaginationIterator<T>(
+    for await (const rawPage of createPaginationIterator<T>(
       collectionRef,
       paginationOptions,
     )) {
+      const page = stripShadowKey
+        ? {
+            ...rawPage,
+            data: rawPage.data.map((d) =>
+              stripHistoryShadowField(d, stripShadowKey),
+            ),
+          }
+        : rawPage;
       if (include && include.length > 0) {
         const populatedData = await populateDocuments(page.data, include);
         yield { ...page, data: populatedData };

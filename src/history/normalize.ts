@@ -56,6 +56,7 @@ function v2ToEntry(doc: V2HistoryDoc): HistoryEntry {
     schemaVersion: 2,
     operation: doc.operation,
     meta: doc.meta ?? {},
+    ...(doc.custom ? { custom: doc.custom } : {}),
     changes: doc.changes ?? {},
   };
 }

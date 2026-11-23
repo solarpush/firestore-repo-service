@@ -354,7 +354,12 @@ function paginationParams(entry: CrudRepoEntry): Record<string, unknown>[] {
     {
       name: "pageSize",
       in: "query",
-      schema: { type: "integer", default: entry.pageSize, maximum: 100 },
+      schema: {
+        type: "integer",
+        default: entry.pageSize,
+        minimum: 1,
+        maximum: 1000,
+      },
       description: "Number of items per page",
     },
     {
@@ -530,7 +535,8 @@ function queryBodySchema(): Record<string, unknown> {
       },
       pageSize: {
         type: "integer",
-        maximum: 100,
+        minimum: 1,
+        maximum: 1000,
         description: "Number of items per page",
       },
       cursor: {
@@ -696,7 +702,8 @@ function buildTypedQueryBodySchema(entry: CrudRepoEntry): Record<string, unknown
       },
       pageSize: {
         type: "integer",
-        maximum: 100,
+        minimum: 1,
+        maximum: 1000,
         description: "Number of items per page",
       },
       cursor: {

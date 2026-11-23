@@ -45,6 +45,7 @@
 import type { Env } from "hono";
 import type { z } from "zod";
 import type { HttpsOptions } from "firebase-functions/v2/https";
+import type { ActorResolverOption } from "../../shared/actor-context";
 
 import type {
   AnyRouteDef,
@@ -127,6 +128,13 @@ export interface ApiRegistryOptions<
    * config) overrides it.
    */
   logger?: Logger;
+
+  /**
+   * Custom actor resolver (or declarative field config) shared across every API
+   * for automatic history shadow metadata capture. A per-API `actorResolver`
+   * overrides it.
+   */
+  actorResolver?: ActorResolverOption;
 }
 
 export interface ApiRegistry<
@@ -238,6 +246,7 @@ export function createApiRegistry<
   const sharedServices = options?.services;
   const sharedErrorHandler = options?.errorHandler;
   const sharedLogger = options?.logger;
+  const sharedActorResolver = options?.actorResolver;
 
   return {
     configs: configs as unknown as TMap,
@@ -263,9 +272,11 @@ export function createApiRegistry<
         api,
         routes,
         services: sharedServices,
-        // Per-API errorHandler / logger (on the config) win over the shared ones.
+        // Per-API errorHandler / logger / actorResolver win over the shared ones.
         errorHandler: (cfg as ApiConfig).errorHandler ?? sharedErrorHandler,
         logger: (cfg as ApiConfig).logger ?? sharedLogger,
+        actorResolver:
+          (cfg as ApiConfig).actorResolver ?? sharedActorResolver,
       });
     },
 
@@ -288,6 +299,8 @@ export function createApiRegistry<
           errorHandler:
             (configs[api] as ApiConfig).errorHandler ?? sharedErrorHandler,
           logger: (configs[api] as ApiConfig).logger ?? sharedLogger,
+          actorResolver:
+            (configs[api] as ApiConfig).actorResolver ?? sharedActorResolver,
         });
         out[api] = Object.keys(httpsOpts).length
           ? server.toFunction(onRequest, httpsOpts)

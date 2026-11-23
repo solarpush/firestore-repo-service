@@ -41,6 +41,7 @@
 
 import type { DocumentOptions } from "firebase-functions/v2/firestore";
 import type { HttpsOptions, onRequest as OnRequestFn } from "firebase-functions/v2/https";
+import type { ActorResolverOption } from "../shared/actor-context";
 import { createHistoryTriggers } from "../history/triggers";
 import type { HistoryTriggersConfig } from "../history/types";
 import type { ConfiguredRepository } from "../repositories/types";
@@ -130,6 +131,11 @@ export interface CreateServersDeps {
    * Per-pipeline or per-repo options override these defaults.
    */
   triggerOptions?: TriggerOptions;
+  /**
+   * Default `actorResolver` applied to Hono-backed servers (e.g. `servers.crud()`).
+   * Per-server options override this default.
+   */
+  actorResolver?: ActorResolverOption;
 }
 
 // ---------------------------------------------------------------------------
@@ -252,6 +258,7 @@ export function createServers<
         ...options,
         repos: fullRepos as CrudServerOptions<TRepos>["repos"],
         httpsOptions: options.httpsOptions ?? deps.httpsOptions,
+        actorResolver: options.actorResolver ?? deps.actorResolver,
       });
       return maybeWrap(handler, deps);
     },

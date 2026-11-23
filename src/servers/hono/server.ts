@@ -37,6 +37,7 @@ import {
 import { ValidationError } from "./types";
 import { buildOpenApiDocument, renderDocsHtml } from "./openapi";
 import { isDocsAuthExtension } from "./docs-auth";
+import { createActorContextMiddleware } from "../../shared/actor-context";
 import {
   createRequestContextMiddleware,
   type AnyServicesContainer,
@@ -69,8 +70,13 @@ export class HonoServer<TEnv extends Env = Env> {
     this.app = new Hono<TEnv>();
     this.mountedRoutes = filterRoutes(options.routes, options.api);
 
-    // Install the request-context middleware FIRST so the AsyncLocalStorage
-    // is populated before any user middleware / handler runs.
+    // Install the actor-context middleware VERY FIRST so AsyncLocalStorage
+    // captures the Hono Context before any auth/user middleware runs; actor
+    // resolution runs lazily at Firestore write time after auth populates c.get("user").
+    this.app.use("*", createActorContextMiddleware(options.actorResolver));
+
+    // Install the request-context middleware so the built-in `ctx` service
+    // resolves to the current request before any user middleware / handler runs.
     if (options.services) {
       this.app.use("*", createRequestContextMiddleware());
     }

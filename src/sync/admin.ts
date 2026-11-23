@@ -27,6 +27,7 @@ import { isAuthExtension } from "../servers/auth";
 import { makeLazyRepo } from "../repositories/factory";
 import { getLinkBase, resolveRegion } from "../servers/utils/link-base";
 import type { SyncQueue } from "./queue";
+import { getHistoryShadowKey } from "../history/inject";
 import { serializeDocument } from "./serializer";
 import type {
   adminsyncConfig,
@@ -52,6 +53,7 @@ interface RepoInfo {
   repoCfg: RepoSyncConfig<string> | undefined;
   repo: any;
   adapters: SyncAdapter[];
+  historyShadowKey: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -167,6 +169,11 @@ export function createadminsyncServer(
       ? adapters.filter((a) => repoCfg.adapters!.includes(a.name))
       : adapters;
 
+    const historyShadowKey =
+      typeof (repo as any)._historyShadowKey === "string"
+        ? ((repo as any)._historyShadowKey as string)
+        : getHistoryShadowKey((repo as any)._historyConfig);
+
     repoInfos.push({
       name,
       schema: (repo as any).schema ?? null,
@@ -177,6 +184,7 @@ export function createadminsyncServer(
       repoCfg,
       repo,
       adapters: activeAdapters,
+      historyShadowKey,
     });
   }
 
@@ -460,11 +468,20 @@ export function createadminsyncServer(
           const snapshot = await paginatedQuery.get();
           if (snapshot.empty) break;
 
+          const effectiveExclude = info.historyShadowKey
+            ? Array.from(
+                new Set([
+                  ...(info.repoCfg?.exclude ?? []),
+                  info.historyShadowKey,
+                ]),
+              )
+            : info.repoCfg?.exclude;
+
           for (const doc of snapshot.docs) {
             const data = doc.data() as Record<string, unknown>;
             const docId = String(data[info.documentKey] ?? doc.id);
             const serialized = serializeDocument(data, {
-              exclude: info.repoCfg?.exclude,
+              exclude: effectiveExclude,
               columnMap: info.repoCfg?.columnMap,
               flat: info.repoCfg?.flat,
               transformDoc: info.repoCfg?.transformDoc,

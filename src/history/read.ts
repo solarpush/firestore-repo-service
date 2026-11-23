@@ -14,6 +14,7 @@ import {
   type CollectionReference,
   type DocumentReference,
 } from "firebase-admin/firestore";
+import { getCurrentActor } from "../shared/actor-context";
 import { computeDiff } from "./diff";
 import { normalizeHistoryDocs } from "./normalize";
 import {
@@ -24,6 +25,8 @@ import {
 } from "./write";
 import type {
   HistoryConfigForModel,
+  HistoryCustomData,
+  HistoryCustomInput,
   HistoryEntry,
   HistoryListOptions,
   HistoryMeta,
@@ -178,6 +181,37 @@ export function createHistoryMethods<T>(
     return list(...pathArgs, { ...opts, operations: [op] });
   }
 
+  function buildCustomPayload(input: HistoryCustomData): HistoryCustomData {
+    const custom: HistoryCustomData = {
+      title: input.title,
+      display: input.display ?? true,
+    };
+    if (input.description !== undefined) custom.description = input.description;
+    if (input.key !== undefined) custom.key = input.key;
+    if (input.data !== undefined) custom.data = input.data;
+    return custom;
+  }
+
+  function resolveActorMeta(): HistoryMeta {
+    const actor = getCurrentActor();
+    const fallback = config.fallbackActor ?? {};
+    const userId =
+      actor?.userId !== undefined ? actor.userId : (fallback.userId ?? null);
+    const userEmail =
+      actor?.userEmail !== undefined
+        ? actor.userEmail
+        : (fallback.userEmail ?? null);
+    return {
+      userId,
+      userEmail,
+      ...(actor?.reason !== undefined ? { reason: actor.reason } : {}),
+      ...(actor?.comment !== undefined ? { comment: actor.comment } : {}),
+      ...(actor?.extras && Object.keys(actor.extras).length > 0
+        ? { extras: actor.extras }
+        : {}),
+    };
+  }
+
   /**
    * Manually record a history entry. Bypasses the trigger and lets the caller
    * pass an explicit before/after pair plus meta (useful for synchronous flows
@@ -191,6 +225,7 @@ export function createHistoryMethods<T>(
       before?: T | null;
       after?: T | null;
       meta?: HistoryMeta;
+      custom?: HistoryCustomData;
     };
     const pathArgs = args.slice(0, -1);
     const entityId = getDocId(pathArgs);
@@ -216,13 +251,35 @@ export function createHistoryMethods<T>(
       (payload.after ?? payload.before ?? null) as Record<string, unknown> | null,
       config,
     );
-    const meta: HistoryMeta = { ...fallbackMeta, ...(payload.meta ?? {}) };
+    const actor = getCurrentActor();
+    const actorMeta: HistoryMeta = actor
+      ? {
+          ...(actor.userId !== undefined ? { userId: actor.userId } : {}),
+          ...(actor.userEmail !== undefined
+            ? { userEmail: actor.userEmail }
+            : {}),
+          ...(actor.reason !== undefined ? { reason: actor.reason } : {}),
+          ...(actor.comment !== undefined ? { comment: actor.comment } : {}),
+          ...(actor.extras && Object.keys(actor.extras).length > 0
+            ? { extras: actor.extras }
+            : {}),
+        }
+      : {};
+    const meta: HistoryMeta = {
+      ...actorMeta,
+      ...fallbackMeta,
+      ...(payload.meta ?? {}),
+    };
+    const custom = payload.custom
+      ? buildCustomPayload(payload.custom)
+      : undefined;
 
     const entry = buildHistoryEntry({
       entityId,
       operation: payload.operation,
       changes,
       meta,
+      custom,
       config,
     });
 
@@ -242,11 +299,69 @@ export function createHistoryMethods<T>(
       schemaVersion: 2,
       operation: result.entry.operation,
       meta: result.entry.meta,
+      ...(result.entry.custom ? { custom: result.entry.custom } : {}),
       changes: result.entry.changes,
     } as HistoryEntry<T>;
   }
 
-  return { list, raw, byField, byOperation, recordManual } as HistoryMethods<T>;
+  /**
+   * Record a custom business action (`operation: "custom"`) independent of
+   * model field diffs (e.g. manual invoice creation, PDF export, email sent).
+   *
+   * Automatically captures the active actor from `AsyncLocalStorage` (or
+   * `fallbackActor`) and merges any explicit `meta` overrides on top.
+   */
+  async function recordCustom(
+    ...args: any[]
+  ): Promise<HistoryEntry<T> | null> {
+    const payload = args[args.length - 1] as HistoryCustomInput;
+    const pathArgs = args.slice(0, -1);
+    const entityId = getDocId(pathArgs);
+
+    const custom = buildCustomPayload(payload);
+    const meta: HistoryMeta = {
+      ...resolveActorMeta(),
+      ...(payload.meta ?? {}),
+    };
+
+    const entry = buildHistoryEntry({
+      entityId,
+      operation: "custom",
+      changes: {},
+      meta,
+      custom,
+      config,
+    });
+
+    const ref = getHistoryRef(documentRef, subcollection, pathArgs);
+    const result = await writeHistoryEntry(ref, entry, config, {
+      repoName,
+      docId: entityId,
+      before: null,
+      after: null,
+    });
+    if (!result.written || !result.entry) return null;
+
+    return {
+      historyDocId: result.entry.historyDocId,
+      historyToObjectId: result.entry.historyToObjectId,
+      historySetAt: result.entry.historySetAt,
+      schemaVersion: 2,
+      operation: result.entry.operation,
+      meta: result.entry.meta,
+      ...(result.entry.custom ? { custom: result.entry.custom } : {}),
+      changes: result.entry.changes,
+    } as HistoryEntry<T>;
+  }
+
+  return {
+    list,
+    raw,
+    byField,
+    byOperation,
+    recordManual,
+    recordCustom,
+  } as HistoryMethods<T>;
 }
 
 /**
@@ -359,11 +474,11 @@ export interface HistoryMethods<T, PathArgs extends readonly unknown[] = [string
    * Convenience wrapper around {@link list} filtering on the operation type.
    *
    * @param args - `[...pathArgs, operation, options?]` where `operation` is
-   *               `"create" | "update" | "delete"`.
+   *               `"create" | "update" | "delete" | "custom"`.
    *
    * @example
    * ```ts
-   * await repos.residences.history!.byOperation("residence_123", "delete");
+   * await repos.residences.history!.byOperation("residence_123", "custom");
    * ```
    */
   byOperation(
@@ -376,17 +491,17 @@ export interface HistoryMethods<T, PathArgs extends readonly unknown[] = [string
    * Useful when:
    * - You already have richer business context than the trigger can extract
    *   (e.g. inside an HTTP handler that knows the authenticated user).
-   * - You want to record an event that isn't a Firestore write (e.g.
-   *   `meta.reason = "exported-to-pdf"`).
+   * - You want to record a diff manually alongside explicit `meta` or `custom`.
    *
    * Honours the same `include` / `exclude` / meta auto-exclusion rules as
-   * the trigger. Returns `null` when the diff is empty (no changes recorded).
+   * the trigger. Returns `null` when `operation === "update"` and the diff is
+   * empty (no changes recorded).
    *
    * > ⚠️ Use sparingly — combining manual records with the trigger can
    * > produce duplicate entries if both fire for the same write.
    *
    * @param args - `[...pathArgs, payload]` where `payload` is
-   *               `{ operation, before?, after?, meta? }`.
+   *               `{ operation, before?, after?, meta?, custom? }`.
    */
   recordManual(
     ...args: [
@@ -396,7 +511,33 @@ export interface HistoryMethods<T, PathArgs extends readonly unknown[] = [string
         before?: T | null;
         after?: T | null;
         meta?: HistoryMeta;
+        custom?: HistoryCustomData;
       },
     ]
+  ): Promise<HistoryEntry<T> | null>;
+
+  /**
+   * Record a custom business action (`operation: "custom"`) independent of
+   * model fields (e.g. manual invoice creation, PDF export, email sent).
+   *
+   * Automatically resolves the current actor from `AsyncLocalStorage` (Hono
+   * request / `withActor`, falling back to `history.fallbackActor`) and merges
+   * any explicit `meta` overrides on top.
+   *
+   * @param args - `[...pathArgs, payload]` where `payload` is
+   *               `{ title, description?, key?, display?, data?, meta? }`.
+   *
+   * @example
+   * ```ts
+   * await repos.pros.history!.recordCustom(proId, {
+   *   key: "invoice_create_manually",
+   *   title: "Création de la facture",
+   *   description: "Facture #F-2026-042 créée manuellement",
+   *   data: { invoiceId: "inv_123", amount: 150 },
+   * });
+   * ```
+   */
+  recordCustom(
+    ...args: [...PathArgs, HistoryCustomInput]
   ): Promise<HistoryEntry<T> | null>;
 }

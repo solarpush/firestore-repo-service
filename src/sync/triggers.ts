@@ -27,6 +27,7 @@
  * ```
  */
 
+import { getHistoryShadowKey } from "../history/inject";
 import { parsePathTemplate } from "../shared/path-template";
 import { serializeDocument } from "./serializer";
 import type { RepoSyncConfig, SyncEvent, SyncTriggersConfig } from "./types";
@@ -59,6 +60,8 @@ interface SyncRepoMeta {
   collectionPath: string | null;
   /** Auto-derived document trigger path template when path is a full template. */
   documentPathTemplate: string | null;
+  /** Shadow history field key to exclude automatically from synced payloads. */
+  historyShadowKey: string | null;
 }
 
 function syncMetaFromConfig(cfg: any): SyncRepoMeta {
@@ -80,6 +83,7 @@ function syncMetaFromConfig(cfg: any): SyncRepoMeta {
       parsed && (!cfg?.isGroup || parsed.collectionPath.includes("/"))
         ? parsed.documentPathTemplate
         : null,
+    historyShadowKey: getHistoryShadowKey(cfg?.history),
   };
 }
 
@@ -97,6 +101,10 @@ function syncMetaFromRepo(repo: any): SyncRepoMeta {
       docTemplate && (!repo?._isGroup || (collectionPath && collectionPath.includes("/")))
         ? docTemplate
         : null,
+    historyShadowKey:
+      typeof repo?._historyShadowKey === "string"
+        ? repo._historyShadowKey
+        : getHistoryShadowKey(repo?._historyConfig),
   };
 }
 
@@ -191,6 +199,9 @@ export function createSyncTriggers<M extends Record<string, any>>(
     if (!documentPath) continue;
 
     const documentKey: string = meta.documentKey;
+    const effectiveExclude = meta.historyShadowKey
+      ? Array.from(new Set([...(repoCfg?.exclude ?? []), meta.historyShadowKey]))
+      : repoCfg?.exclude;
     const topicName = `${topicPrefix}-${repoName}`;
 
     const effectiveTriggerOptions = {
@@ -215,7 +226,7 @@ export function createSyncTriggers<M extends Record<string, any>>(
 
           const docId = String(data[documentKey] ?? after.id);
           const serialized = serializeDocument(data, {
-            exclude: repoCfg?.exclude,
+            exclude: effectiveExclude,
             columnMap: repoCfg?.columnMap,
             flat: repoCfg?.flat,
             transformDoc: repoCfg?.transformDoc,
@@ -238,7 +249,7 @@ export function createSyncTriggers<M extends Record<string, any>>(
 
           const docId = String(data[documentKey] ?? after.id);
           const serialized = serializeDocument(data, {
-            exclude: repoCfg?.exclude,
+            exclude: effectiveExclude,
             columnMap: repoCfg?.columnMap,
             flat: repoCfg?.flat,
             transformDoc: repoCfg?.transformDoc,

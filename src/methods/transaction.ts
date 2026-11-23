@@ -1,4 +1,10 @@
 import type { Firestore } from "firebase-admin/firestore";
+import {
+  getHistoryShadowKey,
+  injectHistoryMeta,
+  stripHistoryShadowField,
+} from "../history/inject";
+import type { HistoryConfigForModel } from "../history/types";
 import { maybeNormalize } from "../shared/date-config";
 
 /**
@@ -74,8 +80,10 @@ export function createTransactionMethods(
   pathKey?: string,
   createdKey?: string,
   updatedKey?: string,
+  historyConfig?: HistoryConfigForModel<any>,
 ) {
   const now = () => new Date();
+  const stripShadowKey = getHistoryShadowKey(historyConfig);
 
   return {
     run: async <R>(
@@ -88,7 +96,10 @@ export function createTransactionMethods(
             const docRef = documentRef(...args);
             const docSnap = (await rawTransaction.get(docRef)) as any;
             if (!docSnap.exists) return null;
-            return maybeNormalize({ ...docSnap.data(), docId: docSnap.id }) as any;
+            return stripHistoryShadowField(
+              maybeNormalize({ ...docSnap.data(), docId: docSnap.id }),
+              stripShadowKey,
+            ) as any;
           },
 
           // Type-safe set method
@@ -121,6 +132,7 @@ export function createTransactionMethods(
             if (updatedKey) {
               enrichedData[updatedKey] = now();
             }
+            injectHistoryMeta(enrichedData, historyConfig);
 
             rawTransaction.set(docRef, enrichedData, mergeOption);
           },
@@ -135,6 +147,7 @@ export function createTransactionMethods(
             if (updatedKey) {
               enrichedData[updatedKey] = now();
             }
+            injectHistoryMeta(enrichedData, historyConfig);
 
             rawTransaction.update(docRef, enrichedData);
           },

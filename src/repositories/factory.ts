@@ -3,6 +3,10 @@ import type {
   Firestore,
   Query,
 } from "firebase-admin/firestore";
+import {
+  getHistoryIdentityKeys,
+  getHistoryShadowKey,
+} from "../history/inject";
 import { createHistoryMethods, type HistoryMethods } from "../history/read";
 import { createAggregateMethods } from "../methods/aggregate";
 import { createBatchMethods } from "../methods/batch";
@@ -86,6 +90,8 @@ export function buildRepoStaticMeta(config: any): Record<string, unknown> {
       typeof config?.path === "string" ? parsedPath.collectionId : null,
     relationalKeys: config?.relationalKeys,
     _historyConfig: historyConfig,
+    _historyShadowKey: getHistoryShadowKey(historyConfig),
+    _historyIdentityKeys: getHistoryIdentityKeys(historyConfig),
     _historySubcollection: historyConfig?.enabled
       ? (historyConfig.subcollection ?? "history")
       : undefined,
@@ -176,6 +182,13 @@ export function createRepository<
             args,
           );
 
+  // History config & shadow metadata resolution
+  const historyConfig = (config as any).history as
+    | { enabled: boolean; [k: string]: any }
+    | undefined;
+  const historyShadowKey = getHistoryShadowKey(historyConfig as any);
+  const historyIdentityKeys = getHistoryIdentityKeys(historyConfig as any);
+
   // Create all method groups
   const getMethods = createGetMethods(
     collectionRef as Query,
@@ -183,12 +196,14 @@ export function createRepository<
     actualCollection,
     documentRef,
     documentKey,
+    historyShadowKey,
   );
   const queryMethods = createQueryMethods(
     collectionRef as Query,
     config.queryKeys,
     config.relationalKeys as Record<string, any> | undefined,
     allRepositories,
+    historyShadowKey,
   );
   const aggregateMethods = createAggregateMethods(collectionRef as Query);
   const crudMethods = createCrudMethods(
@@ -200,6 +215,7 @@ export function createRepository<
     config.updatedKey as string | undefined,
     parentKeys,
     parsedPath.documentPathTemplate,
+    historyConfig as any,
   );
   const batchMethods = createBatchMethods(
     db,
@@ -208,6 +224,7 @@ export function createRepository<
     config.pathKey as string | undefined,
     config.createdKey as string | undefined,
     config.updatedKey as string | undefined,
+    historyConfig as any,
   );
   const transactionMethods = createTransactionMethods(
     db,
@@ -216,11 +233,13 @@ export function createRepository<
     config.pathKey as string | undefined,
     config.createdKey as string | undefined,
     config.updatedKey as string | undefined,
+    historyConfig as any,
   );
   const bulkMethods = createBulkMethods(
     db,
     config.createdKey as string | undefined,
     config.updatedKey as string | undefined,
+    historyConfig as any,
   );
   const systemMethods = createSystemMethods(
     db,
@@ -233,9 +252,6 @@ export function createRepository<
   const populateMethods = createPopulateMethods(config, allRepositories);
 
   // History namespace (opt-in via config.history.enabled)
-  const historyConfig = (config as any).history as
-    | { enabled: boolean; [k: string]: any }
-    | undefined;
   const history: HistoryMethods<any> | null =
     historyConfig?.enabled
       ? (createHistoryMethods(
@@ -274,6 +290,8 @@ export function createRepository<
     // The public `history` key is intentionally the methods namespace, not the
     // config — this private field bridges the two without breaking that API.
     _historyConfig: historyConfig,
+    _historyShadowKey: historyShadowKey,
+    _historyIdentityKeys: historyIdentityKeys,
     // Pass through the Zod schema if one was attached via createRepositoryConfig(schema)
     schema: (config as any).schema,
     // Pass through relational keys built by buildRepositoryRelations

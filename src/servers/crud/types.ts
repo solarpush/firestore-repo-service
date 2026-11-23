@@ -637,7 +637,7 @@ export interface QueryRequestBody {
    */
   select?: string[];
   /**
-   * Number of items per page (max 100).
+   * Number of items per page (min 1, max 1000).
    * @default 25
    */
   pageSize?: number;

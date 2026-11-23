@@ -1,4 +1,6 @@
 import type { DocumentReference, Firestore } from "firebase-admin/firestore";
+import { injectHistoryMeta } from "../history/inject";
+import type { HistoryConfigForModel } from "../history/types";
 
 /**
  * Per-document failure collected from a bulk operation. `ref` is the document
@@ -139,6 +141,7 @@ export function createBulkMethods(
   db: Firestore,
   createdKey?: string,
   updatedKey?: string,
+  historyConfig?: HistoryConfigForModel<any>,
 ) {
   const now = () => new Date();
 
@@ -159,7 +162,7 @@ export function createBulkMethods(
         if (!item) continue;
         const { docRef, data, merge = true } = item;
 
-        // Auto-set createdKey and updatedKey
+        // Auto-set createdKey, updatedKey, and shadow history meta
         const enrichedData = { ...data };
         if (createdKey && enrichedData[createdKey] === undefined) {
           enrichedData[createdKey] = now();
@@ -167,6 +170,7 @@ export function createBulkMethods(
         if (updatedKey) {
           enrichedData[updatedKey] = now();
         }
+        injectHistoryMeta(enrichedData, historyConfig);
 
         void bulkWriter.set(docRef, enrichedData, { merge });
       }
@@ -187,11 +191,12 @@ export function createBulkMethods(
         if (!item) continue;
         const { docRef, data } = item;
 
-        // Auto-set updatedKey
+        // Auto-set updatedKey and shadow history meta
         const enrichedData = { ...data };
         if (updatedKey) {
           enrichedData[updatedKey] = now();
         }
+        injectHistoryMeta(enrichedData, historyConfig);
 
         void bulkWriter.update(docRef, enrichedData);
       }

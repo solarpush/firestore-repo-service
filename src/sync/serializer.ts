@@ -273,9 +273,25 @@ export function serializeDocument(
     const exclude = new Set(options?.exclude);
     const columnMap = options?.columnMap ?? {};
 
+    // Drop excluded top-level keys before flattening so keys starting with
+    // "__" (e.g. "__audit") are reliably excluded without splitting issues.
+    let sourceDoc = doc;
+    if (exclude.size > 0) {
+      let dropped = false;
+      const filtered: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(doc)) {
+        if (exclude.has(k)) {
+          dropped = true;
+          continue;
+        }
+        filtered[k] = v;
+      }
+      if (dropped) sourceDoc = filtered;
+    }
+
     // First flatten the document
     const flat: Record<string, unknown> = {};
-    flattenObject(doc, "", flat);
+    flattenObject(sourceDoc, "", flat);
 
     // Then apply excludes and column renames
     result = {};

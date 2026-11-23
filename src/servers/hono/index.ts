@@ -75,6 +75,18 @@ export {
   type ServicesContainer,
   type AnyServicesContainer,
 } from "./services";
+export {
+  createActorContextMiddleware,
+  createActorResolver,
+  defaultActorResolver,
+  getCurrentActor,
+  setRequestActorMeta,
+  withActor,
+  type ActorResolver,
+  type ActorResolverFieldConfig,
+  type ActorResolverOption,
+  type HistoryActor,
+} from "../../shared/actor-context";
 
 // Codegen exports — useful when wiring custom build pipelines without the CLI.
 export {

@@ -34,6 +34,37 @@ import type {
 } from "./types";
 
 // ---------------------------------------------------------------------------
+// Pagination validation
+// ---------------------------------------------------------------------------
+
+const MAX_CRUD_PAGE_SIZE = 1000;
+
+function parseCrudPageSize(
+  raw: unknown,
+  defaultPageSize: number,
+): { success: true; value: number } | { success: false; error: string } {
+  if (raw === undefined) {
+    return {
+      success: true,
+      value: Math.min(Math.max(1, defaultPageSize), MAX_CRUD_PAGE_SIZE),
+    };
+  }
+  const num =
+    typeof raw === "number"
+      ? raw
+      : typeof raw === "string" && raw.trim() !== ""
+        ? Number(raw)
+        : NaN;
+  if (!Number.isInteger(num) || num <= 0 || num > MAX_CRUD_PAGE_SIZE) {
+    return {
+      success: false,
+      error: `Invalid pageSize: must be an integer between 1 and ${MAX_CRUD_PAGE_SIZE}`,
+    };
+  }
+  return { success: true, value: num };
+}
+
+// ---------------------------------------------------------------------------
 // Response helpers
 // ---------------------------------------------------------------------------
 
@@ -888,10 +919,11 @@ export function createCrudHandlers(
 
     try {
       const query = c.req.query();
-      const pageSize = Math.min(
-        Number(query.pageSize) || entry.pageSize,
-        100, // Max page size
-      );
+      const pageSizeRes = parseCrudPageSize(query.pageSize, entry.pageSize);
+      if (!pageSizeRes.success) {
+        return sendError(c, pageSizeRes.error, 400);
+      }
+      const pageSize = pageSizeRes.value;
       const cursor = query.cursor as string | undefined;
       const direction =
         (query.direction as string)?.toLowerCase() === "prev" ? "prev" : "next";
@@ -1058,7 +1090,11 @@ export function createCrudHandlers(
 
     try {
       const body: QueryRequestBody = ctx.input || {};
-      const pageSize = Math.min(body.pageSize || entry.pageSize, 100);
+      const pageSizeRes = parseCrudPageSize(body.pageSize, entry.pageSize);
+      if (!pageSizeRes.success) {
+        return sendError(c, pageSizeRes.error, 400);
+      }
+      const pageSize = pageSizeRes.value;
       const direction = body.direction === "prev" ? "prev" : "next";
 
       // Capture context for index URL fallback
@@ -1555,7 +1591,8 @@ export function createCrudHandlers(
     const c = ctx.c;
     return c.text("", 204, {
       "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization",
+      "Access-Control-Allow-Headers":
+        "Content-Type, Authorization, X-History-Reason, X-History-Comment",
       "Access-Control-Max-Age": "86400",
     });
   }

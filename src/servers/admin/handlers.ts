@@ -1774,7 +1774,9 @@ export function createAdminHandlers(
           ? "badge-success"
           : op === "delete"
             ? "badge-error"
-            : "badge-info";
+            : op === "custom"
+              ? "badge-secondary"
+              : "badge-info";
       return `<span class="badge badge-sm ${cls}">${escape(op)}</span>`;
     };
 
@@ -1801,7 +1803,16 @@ export function createAdminHandlers(
           .join(" — ");
         let changesHtml = "";
         const changeKeys = Object.keys(e.changes ?? {});
-        if (changeKeys.length === 0) {
+        if (e.custom) {
+          const customTitle = `<strong>${escape(e.custom.title)}</strong>`;
+          const customKey = e.custom.key
+            ? ` <code class="text-xs opacity-60">${escape(e.custom.key)}</code>`
+            : "";
+          const customDesc = e.custom.description
+            ? `<div class="text-xs opacity-80 mt-0.5">${escape(e.custom.description)}</div>`
+            : "";
+          changesHtml = `<div>${customTitle}${customKey}${customDesc}</div>`;
+        } else if (changeKeys.length === 0) {
           changesHtml = '<span class="opacity-40">—</span>';
         } else {
           changesHtml =

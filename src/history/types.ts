@@ -24,7 +24,34 @@ export type HistoryTriggerOptions = TriggerOptions;
 /* Public unified shape                                                      */
 /* ------------------------------------------------------------------------- */
 
-export type HistoryOperation = "create" | "update" | "delete";
+export type HistoryOperation = "create" | "update" | "delete" | "custom";
+
+/**
+ * Structured payload attached to `operation: "custom"` history entries
+ * (business actions independent of model fields, e.g. manual invoice creation,
+ * PDF export, email sent, etc.).
+ */
+export interface HistoryCustomData {
+  /** Human-readable title (e.g. `"Création de la facture"`). */
+  title: string;
+  /** Optional human-readable description (e.g. `"Facture #F-2026-042 créée manuellement"`). */
+  description?: string;
+  /** Optional business action key for filtering/grouping/icons (e.g. `"invoice_create_manually"`). */
+  key?: string;
+  /** Optional front-end visibility flag (default: `true`). */
+  display?: boolean;
+  /** Optional arbitrary structured business payload (e.g. `{ invoiceId, amount }`). */
+  data?: Record<string, unknown>;
+}
+
+/** Input payload accepted by `repo.history.recordCustom(...)`. */
+export interface HistoryCustomInput extends HistoryCustomData {
+  /**
+   * Optional metadata overrides (`reason`, `comment`, `extras`, `userId`,
+   * `userEmail`). Automatically merged on top of the active ALS actor.
+   */
+  meta?: HistoryMeta;
+}
 
 /**
  * Detected JS/Firestore type of a value as stored in a history entry.
@@ -75,6 +102,8 @@ export interface HistoryEntry<T = Record<string, unknown>> {
   operation: HistoryOperation;
   /** Captured author / context information. */
   meta: HistoryMeta;
+  /** Present on `operation: "custom"` entries (business actions independent of model fields). */
+  custom?: HistoryCustomData;
   /** Per-field changes. Keys are field names of T. */
   changes: { [K in keyof T & string]?: HistoryFieldChange } & {
     [field: string]: HistoryFieldChange;
@@ -93,6 +122,8 @@ export interface V2HistoryDoc {
   historySetAt: Timestamp;
   operation: HistoryOperation;
   meta: HistoryMeta;
+  /** Present on `operation: "custom"` entries. */
+  custom?: HistoryCustomData;
   changes: Record<string, HistoryFieldChange>;
   /** Optional TTL marker (Firestore deletes the doc after this date). */
   expiresAt?: Timestamp;
@@ -128,6 +159,53 @@ export interface V1HistoryDoc {
 /* Configuration                                                             */
 /* ------------------------------------------------------------------------- */
 
+/** Default top-level shadow field name stored on Firestore documents for auto-injected history metadata. */
+export const DEFAULT_HISTORY_SHADOW_KEY = "_historyMeta";
+
+/**
+ * Customize (or disable via `false`) the sub-field names stored inside the
+ * shadow metadata object on Firestore documents.
+ */
+export interface HistoryShadowFieldsConfig {
+  /** Key inside the shadow object for author userId, or `false` to omit. Default: `"userId"`. */
+  userId?: string | false;
+  /** Key inside the shadow object for author userEmail, or `false` to omit. Default: `"userEmail"`. */
+  userEmail?: string | false;
+  /** Key inside the shadow object for change reason, or `false` to omit. Default: `"reason"`. */
+  reason?: string | false;
+  /** Key inside the shadow object for change comment, or `false` to omit. Default: `"comment"`. */
+  comment?: string | false;
+  /** Key inside the shadow object for extras map, or `false` to omit. Default: `"extras"`. */
+  extras?: string | false;
+}
+
+/**
+ * Configuration for the internal shadow field used to transport actor metadata
+ * to Firestore `onDocumentWritten` triggers without modifying Zod schemas.
+ */
+export interface HistoryShadowConfig {
+  /**
+   * Top-level field name stored on the Firestore document (not required in the
+   * Zod schema, automatically excluded from diffs and sync, and stripped on read).
+   * Default: `"_historyMeta"`.
+   */
+  key?: string;
+  /**
+   * Customize or disable individual sub-field names inside the shadow object.
+   * Default: `{ userId: "userId", userEmail: "userEmail", reason: "reason", comment: "comment", extras: "extras" }`.
+   */
+  fields?: HistoryShadowFieldsConfig;
+}
+
+/**
+ * Fallback author values written when no actor is active in `AsyncLocalStorage`
+ * (crons, scripts, admin UI, public routes).
+ */
+export interface HistoryFallbackActor {
+  userId?: string | null;
+  userEmail?: string | null;
+}
+
 /**
  * Per-repo history configuration. Attached on the repository config under
  * the `history` key. All meta sub-keys must reference fields that exist on
@@ -138,6 +216,27 @@ export interface HistoryConfigBase {
   enabled: boolean;
   /** Subcollection name used to store history docs. Default: "history". */
   subcollection?: string;
+  /**
+   * Automatically inject actor metadata from `AsyncLocalStorage` into the
+   * shadow field on repository writes (`create`, `set`, `update`, `batch`,
+   * `transaction`, `bulk`). Default: `true` when `enabled: true`.
+   */
+  autoInjectMeta?: boolean;
+  /**
+   * Shadow field configuration (zero Zod schema changes).
+   *
+   * - Omitted or `true` (when `meta` is absent): uses `"_historyMeta"` with default sub-fields.
+   * - `string`: shorthand for `{ key: "<customKey>" }`.
+   * - `HistoryShadowConfig`: customize both `key` and nested `fields`.
+   * - `false`: disable shadow metadata injection/reading.
+   */
+  shadow?: boolean | string | HistoryShadowConfig;
+  /**
+   * Fallback actor written when no actor is active in `AsyncLocalStorage` so
+   * previous author metadata never leaks onto subsequent writes.
+   * Default: `{ userId: null, userEmail: null }`.
+   */
+  fallbackActor?: HistoryFallbackActor;
   /**
    * Optional Firestore TTL configuration. When set, every written history doc
    * gets an `expiresAt` Timestamp at `now + days`. You still need to enable
