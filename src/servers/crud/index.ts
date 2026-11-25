@@ -106,13 +106,20 @@ export function createCrudServer<
       allowedIncludes: cfg.allowedIncludes as string[] | undefined,
       validate: cfg.validate as CrudRepoEntry["validate"],
       rules: cfg.rules,
+      hooks: cfg.hooks,
     };
 
     registry[name] = entry;
   }
 
   const indexesErrorCb = options.indexesError ?? options.onIndexError;
-  const handlers = createCrudHandlers(registry, base, verbose, indexesErrorCb);
+  const handlers = createCrudHandlers(
+    registry,
+    base,
+    verbose,
+    indexesErrorCb,
+    options.onHookError,
+  );
 
   const openapi = options.openapi;
   const openapiOpts = openapi && typeof openapi === "object" ? openapi : {};
@@ -253,23 +260,60 @@ export {
   createBeforeRules,
   createRules,
 } from "./rules";
+export {
+  applyMutations,
+  createBeforeCreateMutations,
+  createBeforeUpdateMutations,
+  createMutations,
+} from "./mutations";
+export {
+  applyEffects,
+  createAfterUpdateEffects,
+  createEffects,
+} from "./effects";
 export type {
+  AnyCrudHooks,
   ApiResponse,
+  ApplyEffectsResult,
+  CrudAfterBatchContext,
+  CrudAfterBatchCreatedItem,
+  CrudAfterBatchDeletedItem,
+  CrudAfterBatchUpdatedItem,
+  CrudAfterCreateContext,
+  CrudAfterDeleteContext,
+  CrudAfterUpdateContext,
+  CrudBeforeCreateContext,
+  CrudBeforeUpdateContext,
+  CrudEffectOperation,
+  CrudHookErrorCallback,
+  CrudHookErrorContext,
+  CrudHookName,
+  CrudHooks,
   CrudRepoConfig,
   CrudRepoEntry,
   CrudRepoRegistry,
   CrudRules,
   CrudServerOptions,
   CrudUpdateRuleContext,
+  CrudWriteOperation,
   DeepDiffReturn,
+  EffectExecutionResult,
+  EffectPredicateArgs,
+  EffectsMap,
   FieldRole,
   IndexErrorCallback,
   IndexErrorContext,
   ListResponseData,
+  MutationContext,
+  MutationRule,
+  MutationsMap,
+  PreWriteMutation,
+  PreWriteMutationFn,
   QueryRequestBody,
   RepoFieldPath,
   RepoRelationKeys,
   Rule,
+  RuleEffect,
   RuleResult,
   RulesMap,
   UserFieldPath,

@@ -25,8 +25,11 @@ import { toQueryError, type QueryErrorContext } from "../admin/index-url";
 import { computeDeepDiff } from "./rules";
 import type {
   ApiResponse,
+  CrudHookErrorCallback,
+  CrudHookErrorContext,
   CrudRepoEntry,
   CrudRepoRegistry,
+  DeepDiffReturn,
   IndexErrorCallback,
   ListResponseData,
   QueryRequestBody,
@@ -734,6 +737,27 @@ async function deserializeCursor(
   }
 }
 
+/**
+ * Extract a non-empty plain object of defined fields from a hook's optional
+ * `changesNeeded` return value (`Partial<T>`). Returns `null` when empty or
+ * not a plain object, and strips `undefined` entries so Firestore `.update()`
+ * does not fail on undefined values.
+ */
+function pickDefinedChanges(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return null;
+  }
+  const defined: Record<string, unknown> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(value)) {
+    if (v !== undefined) {
+      defined[k] = v;
+      count++;
+    }
+  }
+  return count > 0 ? defined : null;
+}
+
 // ---------------------------------------------------------------------------
 // Handlers factory
 // ---------------------------------------------------------------------------
@@ -743,7 +767,71 @@ export function createCrudHandlers(
   basePath: string,
   verbose: boolean,
   onIndexError?: IndexErrorCallback,
+  onHookError?: CrudHookErrorCallback,
 ) {
+  /**
+   * Report an error thrown by a post-write hook (or its follow-up `changesNeeded`
+   * update) without turning a committed write into a misleading HTTP 500.
+   */
+  async function reportHookError(
+    entry: CrudRepoEntry,
+    logger: any,
+    errCtx: Omit<CrudHookErrorContext, "error">,
+    error: unknown,
+  ): Promise<void> {
+    let handled = false;
+    if (entry.hooks?.onAfterError) {
+      handled = true;
+      try {
+        const res = entry.hooks.onAfterError(error, errCtx.hook);
+        if (res instanceof Promise) {
+          await res;
+        }
+      } catch (cbErr) {
+        // eslint-disable-next-line no-console
+        console.error("[crudServer] Error in hooks.onAfterError callback:", cbErr);
+      }
+    }
+    if (onHookError) {
+      handled = true;
+      try {
+        const res = onHookError({ ...errCtx, error });
+        if (res instanceof Promise) {
+          await res;
+        }
+      } catch (cbErr) {
+        // eslint-disable-next-line no-console
+        console.error("[crudServer] Error in onHookError callback:", cbErr);
+      }
+    }
+    if (handled) return;
+    if (logger && typeof logger.error === "function") {
+      logger.error(error, {
+        hook: errCtx.hook,
+        repoName: errCtx.repoName,
+        path: errCtx.path,
+        ...(errCtx.id !== undefined ? { id: errCtx.id } : {}),
+        ...(errCtx.pathArgs !== undefined
+          ? { pathArgs: errCtx.pathArgs }
+          : {}),
+      });
+      return;
+    }
+    // eslint-disable-next-line no-console
+    console.error(
+      `[crudServer] Hook "${errCtx.hook}" failed on repo "${errCtx.repoName}":`,
+      {
+        hook: errCtx.hook,
+        repoName: errCtx.repoName,
+        path: errCtx.path,
+        ...(errCtx.id !== undefined ? { id: errCtx.id } : {}),
+        ...(errCtx.pathArgs !== undefined
+          ? { pathArgs: errCtx.pathArgs }
+          : {}),
+        error,
+      },
+    );
+  }
   // ── Authorization helpers ───────────────────────────────────────────────
   /**
    * Default-deny gate: when the server has `auth` configured, reject any
@@ -1432,8 +1520,19 @@ export function createCrudHandlers(
         }
       }
 
+      // Pre-write mutations hook (mutates validation.data by reference)
+      if (entry.hooks?.beforeCreate) {
+        await entry.hooks.beforeCreate({
+          user,
+          body: validation.data as any,
+          params,
+          c,
+        });
+      }
+
       // Create document
       let created: any;
+      let explicitPathArgs: string[] | undefined;
       if (entry.isGroup && entry.parentKeys && entry.parentKeys.length > 0) {
         const data: Record<string, any> = { ...validation.data };
         const missingKeys = entry.parentKeys.filter(
@@ -1443,25 +1542,78 @@ export function createCrudHandlers(
             (typeof data[k] === "string" && data[k].trim() === ""),
         );
         if (missingKeys.length > 0) {
-          sendError(
+          return sendError(
             c,
             `Missing parent key(s) for subcollection create: ${missingKeys.join(", ")}`,
             400,
           );
-          return;
         }
         if (typeof entry.repo.create === "function") {
           created = await entry.repo.create(data as any);
         } else {
           const parentIds = entry.parentKeys.map((k) => String(data[k]));
           const docId = data[entry.documentKey] || generateFirestoreId();
+          explicitPathArgs = [...parentIds, docId];
           created = await entry.repo.set(...parentIds, docId, data);
         }
       } else {
         created = await entry.repo.create(validation.data as any);
       }
 
-      return sendSuccess(c, created, undefined, 201);
+      let finalDoc = created;
+      if (entry.hooks?.afterCreate) {
+        const rawCreatedId =
+          created?.[entry.documentKey] ??
+          explicitPathArgs?.[explicitPathArgs.length - 1] ??
+          "";
+        const createdId = String(rawCreatedId);
+        const pathArgs =
+          explicitPathArgs ??
+          extractPathArgs(created, entry) ??
+          extractPathArgs(
+            {
+              ...validation.data,
+              ...(createdId ? { [entry.documentKey]: createdId } : {}),
+            },
+            entry,
+          ) ??
+          (createdId ? [createdId] : []);
+
+        try {
+          const extraChanges = await entry.hooks.afterCreate({
+            user,
+            doc: created,
+            id: createdId,
+            pathArgs,
+            params,
+            c,
+          });
+          const definedChanges = pickDefinedChanges(extraChanges);
+          if (definedChanges && pathArgs.length > 0) {
+            finalDoc = await entry.repo.update(
+              ...pathArgs,
+              definedChanges as any,
+            );
+          }
+        } catch (hookErr) {
+          await reportHookError(
+            entry,
+            ctx.logger,
+            {
+              hook: "afterCreate",
+              repoName: entry.name,
+              path: entry.path,
+              id: createdId,
+              pathArgs,
+              user,
+              c,
+            },
+            hookErr,
+          );
+        }
+      }
+
+      return sendSuccess(c, finalDoc, undefined, 201);
     } catch (err) {
       const message =
         verbose && err instanceof Error
@@ -1525,6 +1677,27 @@ export function createCrudHandlers(
       });
       if (!updateRuleCheck.allowed) return updateRuleCheck.errorResponse;
 
+      // Pre-write mutations hook (mutates validation.data by reference)
+      if (entry.hooks?.beforeUpdate) {
+        const preHookDiff = entry.rules?.update
+          ? computeDeepDiff(existingDoc as any, validation.data)
+          : diff;
+        await entry.hooks.beforeUpdate({
+          user,
+          doc: existingDoc as any,
+          body: validation.data as any,
+          diff: preHookDiff,
+          params,
+          c,
+        });
+      }
+
+      // Recompute diff AFTER rules.update & hooks.beforeUpdate so preWrite mutations are included
+      const finalBody = { ...validation.data };
+      const finalDiff = entry.hooks?.afterUpdate
+        ? computeDeepDiff(existingDoc as any, finalBody)
+        : diff;
+
       // Update document — derive path args for subcollections
       const pathArgs = extractPathArgs(existingDoc, entry) ?? [id];
       const updated = await entry.repo.update(
@@ -1532,7 +1705,46 @@ export function createCrudHandlers(
         validation.data as any,
       );
 
-      return sendSuccess(c, updated);
+      let finalDoc = updated;
+      if (entry.hooks?.afterUpdate) {
+        try {
+          const extraChanges = await entry.hooks.afterUpdate({
+            user,
+            before: existingDoc as any,
+            after: updated as any,
+            body: finalBody as any,
+            diff: finalDiff,
+            id,
+            pathArgs,
+            params,
+            c,
+          });
+          const definedChanges = pickDefinedChanges(extraChanges);
+          if (definedChanges) {
+            finalDoc = await entry.repo.update(
+              ...pathArgs,
+              definedChanges as any,
+            );
+          }
+        } catch (hookErr) {
+          await reportHookError(
+            entry,
+            ctx.logger,
+            {
+              hook: "afterUpdate",
+              repoName: entry.name,
+              path: entry.path,
+              id,
+              pathArgs,
+              user,
+              c,
+            },
+            hookErr,
+          );
+        }
+      }
+
+      return sendSuccess(c, finalDoc);
     } catch (err) {
       const message =
         verbose && err instanceof Error
@@ -1576,6 +1788,35 @@ export function createCrudHandlers(
 
       const pathArgs = extractPathArgs(doc, entry) ?? [id];
       await entry.repo.delete(...pathArgs);
+
+      if (entry.hooks?.afterDelete) {
+        try {
+          await entry.hooks.afterDelete({
+            user,
+            doc: doc as any,
+            id,
+            pathArgs,
+            params,
+            c,
+          });
+        } catch (hookErr) {
+          await reportHookError(
+            entry,
+            ctx.logger,
+            {
+              hook: "afterDelete",
+              repoName: entry.name,
+              path: entry.path,
+              id,
+              pathArgs,
+              user,
+              c,
+            },
+            hookErr,
+          );
+        }
+      }
+
       return sendSuccess(c, { deleted: true });
     } catch (err) {
       const message =
@@ -1614,6 +1855,19 @@ export function createCrudHandlers(
 
       const batch = entry.repo.batch.create();
       const results = [];
+      const hasHooks = !!entry.hooks;
+      const createdItems: Array<{ id: string; pathArgs: string[]; doc: any }> =
+        [];
+      const updatedItems: Array<{
+        id: string;
+        pathArgs: string[];
+        before: any;
+        after: any;
+        body: any;
+        diff: DeepDiffReturn<any>;
+      }> = [];
+      const deletedItems: Array<{ id: string; pathArgs: string[]; doc: any }> =
+        [];
 
       for (const op of body.operations) {
         if (!op.type || !["create", "update", "delete"].includes(op.type)) {
@@ -1638,21 +1892,55 @@ export function createCrudHandlers(
           if (!validation.success)
             return sendError(c, (validation as any).error, 400);
 
-          let docId = op.data[entry.documentKey] || generateFirestoreId();
+          if (entry.hooks?.beforeCreate) {
+            await entry.hooks.beforeCreate({
+              user,
+              body: validation.data as any,
+              params,
+              c,
+            });
+          }
+
+          let docId =
+            op.data[entry.documentKey] ||
+            (validation.data[entry.documentKey] as string | undefined) ||
+            generateFirestoreId();
           const data = { ...validation.data };
           if (entry.createdKey && data[entry.createdKey] === undefined) {
             data[entry.createdKey] = new Date();
           }
 
+          let pathArgs: string[];
           if (entry.isGroup && entry.parentKeys) {
             const parentIds = entry.parentKeys.map(
-              (k: string) => data[k] as string,
+              (k: string) => String(data[k]),
             );
+            pathArgs = [...parentIds, docId];
             batch.set(...parentIds, docId, data);
           } else {
+            pathArgs = [docId];
             batch.set(docId, data);
           }
           results.push({ op: "create", id: docId });
+
+          if (hasHooks) {
+            const createdDoc: Record<string, unknown> = {
+              ...data,
+              [entry.documentKey]: docId,
+            };
+            if (
+              entry.pathKey &&
+              typeof (entry.repo as any).documentRef === "function"
+            ) {
+              try {
+                const ref = (entry.repo as any).documentRef(...pathArgs);
+                if (ref?.path) createdDoc[entry.pathKey] = ref.path;
+              } catch {
+                // Ignore in minimal mocks
+              }
+            }
+            createdItems.push({ id: docId, pathArgs, doc: createdDoc });
+          }
         } else if (op.type === "update") {
           if (!op.id) return sendError(c, "id required for update", 400);
 
@@ -1688,11 +1976,42 @@ export function createCrudHandlers(
           });
           if (!updateRuleCheck.allowed) return updateRuleCheck.errorResponse;
 
+          if (entry.hooks?.beforeUpdate) {
+            const preHookDiff = entry.rules?.update
+              ? computeDeepDiff(existingDoc as any, validation.data)
+              : diff;
+            await entry.hooks.beforeUpdate({
+              user,
+              doc: existingDoc as any,
+              body: validation.data as any,
+              diff: preHookDiff,
+              params,
+              c,
+            });
+          }
+
+          // Recompute diff AFTER rules.update & hooks.beforeUpdate so preWrite mutations are included
+          const finalBody = { ...validation.data };
+          const finalDiff = hasHooks
+            ? computeDeepDiff(existingDoc as any, finalBody)
+            : diff;
+
           const pathArgs = extractPathArgs(existingDoc, entry) ?? [
             op.id,
           ];
           batch.update(...pathArgs, validation.data);
           results.push({ op: "update", id: op.id });
+
+          if (hasHooks) {
+            updatedItems.push({
+              id: op.id,
+              pathArgs,
+              before: existingDoc,
+              after: finalDiff.after,
+              body: finalBody,
+              diff: finalDiff,
+            });
+          }
         } else if (op.type === "delete") {
           if (!entry.allowDelete)
             return sendError(c, "Delete not allowed", 403);
@@ -1710,10 +2029,153 @@ export function createCrudHandlers(
           const pathArgs = extractPathArgs(doc, entry) ?? [op.id];
           batch.delete(...pathArgs);
           results.push({ op: "delete", id: op.id });
+
+          if (hasHooks) {
+            deletedItems.push({ id: op.id, pathArgs, doc });
+          }
         }
       }
 
       await batch.commit();
+
+      const hasAnyOp =
+        createdItems.length > 0 ||
+        updatedItems.length > 0 ||
+        deletedItems.length > 0;
+
+      if (entry.hooks && hasAnyOp) {
+        if (entry.hooks.afterBatch) {
+          try {
+            await entry.hooks.afterBatch({
+              user,
+              created: createdItems,
+              updated: updatedItems,
+              deleted: deletedItems,
+              params,
+              c,
+            });
+          } catch (hookErr) {
+            await reportHookError(
+              entry,
+              ctx.logger,
+              {
+                hook: "afterBatch",
+                repoName: entry.name,
+                path: entry.path,
+                user,
+                c,
+              },
+              hookErr,
+            );
+          }
+        } else {
+          if (entry.hooks.afterCreate) {
+            for (const item of createdItems) {
+              try {
+                const extraChanges = await entry.hooks.afterCreate({
+                  user,
+                  doc: item.doc,
+                  id: item.id,
+                  pathArgs: item.pathArgs,
+                  params,
+                  c,
+                });
+                const definedChanges = pickDefinedChanges(extraChanges);
+                if (definedChanges && item.pathArgs.length > 0) {
+                  await entry.repo.update(
+                    ...item.pathArgs,
+                    definedChanges as any,
+                  );
+                }
+              } catch (hookErr) {
+                await reportHookError(
+                  entry,
+                  ctx.logger,
+                  {
+                    hook: "afterCreate",
+                    repoName: entry.name,
+                    path: entry.path,
+                    id: item.id,
+                    pathArgs: item.pathArgs,
+                    user,
+                    c,
+                  },
+                  hookErr,
+                );
+              }
+            }
+          }
+          if (entry.hooks.afterUpdate) {
+            for (const item of updatedItems) {
+              try {
+                const extraChanges = await entry.hooks.afterUpdate({
+                  user,
+                  before: item.before,
+                  after: item.after,
+                  body: item.body,
+                  diff: item.diff,
+                  id: item.id,
+                  pathArgs: item.pathArgs,
+                  params,
+                  c,
+                });
+                const definedChanges = pickDefinedChanges(extraChanges);
+                if (definedChanges && item.pathArgs.length > 0) {
+                  await entry.repo.update(
+                    ...item.pathArgs,
+                    definedChanges as any,
+                  );
+                }
+              } catch (hookErr) {
+                await reportHookError(
+                  entry,
+                  ctx.logger,
+                  {
+                    hook: "afterUpdate",
+                    repoName: entry.name,
+                    path: entry.path,
+                    id: item.id,
+                    pathArgs: item.pathArgs,
+                    user,
+                    c,
+                  },
+                  hookErr,
+                );
+              }
+            }
+          }
+          if (entry.hooks.afterDelete) {
+            for (const item of deletedItems) {
+              try {
+                await entry.hooks.afterDelete({
+                  user,
+                  doc: item.doc,
+                  id: item.id,
+                  pathArgs: item.pathArgs,
+                  params,
+                  c,
+                });
+              } catch (hookErr) {
+                await reportHookError(
+                  entry,
+                  ctx.logger,
+                  {
+                    hook: "afterDelete",
+                    repoName: entry.name,
+                    path: entry.path,
+                    id: item.id,
+                    pathArgs: item.pathArgs,
+                    user,
+                    c,
+                  },
+                  hookErr,
+                );
+              }
+            }
+          }
+        }
+      }
+
       return sendSuccess(c, { results });
     } catch (err) {
       const message =

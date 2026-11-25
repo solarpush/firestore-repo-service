@@ -144,6 +144,7 @@ Send complex filter conditions including `where` (AND), `orWhere` (simple OR), a
 | `middlewares` | `MiddlewareHandler[]` | Custom Hono middleware array |
 | `repos` | `Record<string, CrudRepoConfig>` | Per-repository configuration mapping |
 | `indexesError` | `(err: { repoName, error, indexUrl, c }) => void` | Callback triggered when a Firestore missing-index error occurs |
+| `onHookError` | `(ctx: CrudHookErrorContext) => void \| Promise<void>` | Callback invoked when a post-write hook (or `changesNeeded` follow-up update) throws |
 | `openapi` | `OpenAPISpecOptions` | OpenAPI 3.1 documentation settings |
 | `verbose` | `boolean` | Include detailed error messages in HTTP 500 responses |
 
@@ -158,7 +159,8 @@ Send complex filter conditions including `where` (AND), `orWhere` (simple OR), a
 | `orderableFields` | `string[]` | List of allowed fields for ordering |
 | `allowedIncludes` | `string[]` | List of relation keys allowed in `includes` |
 | `allowDelete` | `boolean` | Whether `DELETE /:id` is enabled |
-| `rules` | `CrudRule[]` | Before rules & diff engine for mutation validation |
+| `rules` | `CrudRules<TRepo>` | Per-operation authorization, before-rules & `preWrite` mutations |
+| `hooks` | `CrudHooks<TRepo>` | Post-write lifecycle hooks (`afterCreate`, `afterUpdate`, `afterDelete`, `afterBatch`) |
 | `pageSize` | `number` | Default page size for list requests |
 
 ---
@@ -197,6 +199,112 @@ repos: {
 ```
 
 If a rule returns `false` or a string error message, the mutation is rejected with `HTTP 403 Forbidden` without writing to Firestore.
+
+---
+
+## Lifecycle Hooks, Mutations & Effects (`hooks`)
+
+While `rules` govern authorization and before-validation checks, `hooks` manage both **pre-write mutations** and **post-write reactive side effects** with full model type inference from each repository:
+
+- **`beforeCreate`** (`POST /:repoName` & batch `create`): runs after validation and `rules.create`. Mutate `ctx.body` in place to normalize or inject server-derived fields.
+- **`beforeUpdate`** (`PUT/PATCH /:repoName/:id` & batch `update`): runs after validation and `rules.update`. Mutate `ctx.body` in place; `diff` is **recomputed afterward** so mutated fields are captured by `afterUpdate` / `afterBatch`.
+- **`afterCreate`** (`POST /:repoName`): receives `{ user, doc, id, pathArgs, params, c }`. May optionally return a non-empty `Partial<T>` to patch the newly created document via `repo.update(...pathArgs, changes)` and return the patched document in the HTTP 201 response.
+- **`afterUpdate`** (`PUT/PATCH /:repoName/:id`): receives `{ user, before, after, body, diff, id, pathArgs, params, c }`. The `diff` is **recomputed after `rules.update` and `beforeUpdate`**, so fields added or modified during pre-write are present in `diff.changes` and `diff.after`. May optionally return a non-empty `Partial<T>` to apply follow-up changes to the current document and return the final document in the HTTP 200 response.
+- **`afterDelete`** (`DELETE /:repoName/:id`): receives `{ user, doc, id, pathArgs, params, c }` where `doc` is the snapshot captured prior to deletion.
+- **`afterBatch`** (`POST /:repoName/batch`): called **once after `batch.commit()`** with `{ user, created, updated, deleted, params, c }` (each `updated` item carries its `diff` recomputed after pre-write mutations). If `afterBatch` is omitted, the server automatically falls back to invoking `afterCreate` / `afterUpdate` / `afterDelete` sequentially on each committed item.
+- **`onAfterError`**: per-repo error callback `(err, phase) => void` invoked when any `after*` hook fails (in addition to server-wide `onHookError`).
+
+### Built-in helpers (`mutations` & `effects`)
+
+Aligned with `createRules` / `applyRules` / `createBeforeRules`, the package exports declarative builders ready to plug into `hooks`:
+
+- **Pre-write mutations**: `createMutations`, `applyMutations`, `createBeforeCreateMutations`, `createBeforeUpdateMutations` (indexed by model field key plus `"*"` wildcard, with optional `operations: ["create"] | ["update"]` filter).
+- **Post-write effects**: `createEffects`, `applyEffects`, `createAfterUpdateEffects` (indexed by model field key plus `"*"` wildcard, with isolated per-rule error capture via `onRuleError` and automatic `changesNeeded` aggregation).
+
+```typescript
+import {
+  createAfterUpdateEffects,
+  createBeforeCreateMutations,
+  createBeforeUpdateMutations,
+  createEffects,
+  createMutations,
+  withActor,
+} from "@lpdjs/firestore-repo-service";
+
+const eventMutations = createMutations<PreventionEvent>({
+  proId: [
+    {
+      description: "Auto-accept when a pro is assigned",
+      operations: ["update"],
+      mutation: ({ body, diff }) => {
+        if (diff.changes.proId) {
+          body.status = "accepted";
+          body.publicationStatus = "toRepublish";
+        }
+      },
+    },
+  ],
+  "*": [
+    ({ body }) => {
+      if (typeof body.title === "string") body.title = body.title.trim();
+    },
+  ],
+});
+
+const eventEffects = createEffects<PreventionEvent, { after: PreventionEvent }>({
+  status: [
+    {
+      description: "Notify when accepted",
+      rule: ({ diff }) => diff.changes.status === "accepted",
+      handler: async ({ after }) => {
+        await notifyAssignment(after);
+        return { notifiedAt: new Date() }; // optional follow-up patch
+      },
+    },
+  ],
+});
+
+export const api = servers.crud({
+  basePath: "/api",
+  onHookError: ({ hook, repoName, id, error }) => {
+    logger.error(`[CRUD ${hook}] failed on ${repoName}/${id ?? "batch"}`, error);
+  },
+  repos: {
+    preventionEvents: {
+      path: "prevention/prev_rules/prev_workshops/{workshopId}/prev_events",
+      hooks: {
+        beforeCreate: createBeforeCreateMutations(eventMutations),
+        beforeUpdate: createBeforeUpdateMutations(eventMutations),
+        afterUpdate: createAfterUpdateEffects(
+          eventEffects,
+          (ctx) => ({ after: ctx.after }),
+          {
+            onRuleError: (r) =>
+              logger.error(`[afterUpdate] Effect failed: ${r.description}`, r.error),
+          },
+        ),
+        afterBatch: async ({ updated }) => {
+          // Runs ONCE after batch.commit() — ideal for deduplicating recalculations
+          const workshopIds = new Set(updated.map((u) => u.pathArgs[0]));
+          await withActor({ userId: "system" }, async () => {
+            for (const wid of workshopIds) {
+              await recalculateWorkshop(wid);
+            }
+          });
+        },
+        onAfterError: (err, phase) => {
+          logger.error(`[preventionEvents:${phase}]`, err);
+        },
+      },
+    },
+  },
+});
+```
+
+**Execution guarantees:**
+- Every hook is **`await`ed before sending the HTTP response** (safe on Cloud Functions v2, where CPU is throttled once the response finishes).
+- Post-write hook errors (and errors from follow-up `changesNeeded` patches) are **caught and routed to `hooks.onAfterError` / `onHookError`** (falling back to the Hono `logger` or `console.error`) so a committed write never returns a misleading HTTP 500.
+- The `actorResolver` `AsyncLocalStorage` scope remains active during hook execution: cascading repository writes automatically inherit the HTTP actor's `_historyMeta`, or can override it with `withActor({ userId: "system" }, ...)`.
 
 ---
 

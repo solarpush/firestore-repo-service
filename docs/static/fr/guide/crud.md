@@ -144,6 +144,7 @@ Envoyez des conditions de filtrage complexes incluant `where` (ET), `orWhere` (O
 | `middlewares` | `MiddlewareHandler[]` | Tableau de middlewares Hono personnalisés |
 | `repos` | `Record<string, CrudRepoConfig>` | Configuration par repository |
 | `indexesError` | `(err: { repoName, error, indexUrl, c }) => void` | Callback déclenché lors d'une erreur d'index manquant Firestore |
+| `onHookError` | `(ctx: CrudHookErrorContext) => void \| Promise<void>` | Callback déclenché lorsqu'un hook post-écriture (ou son patch `changesNeeded`) lève une erreur |
 | `openapi` | `OpenAPISpecOptions` | Paramètres de documentation OpenAPI 3.1 |
 | `verbose` | `boolean` | Afficher les détails des erreurs serveur lors d'un code HTTP 500 |
 
@@ -158,7 +159,8 @@ Envoyez des conditions de filtrage complexes incluant `where` (ET), `orWhere` (O
 | `orderableFields` | `string[]` | Liste des champs autorisés pour le tri |
 | `allowedIncludes` | `string[]` | Liste des clés de relation autorisées dans `includes` |
 | `allowDelete` | `boolean` | Activer ou non l'endpoint `DELETE /:id` |
-| `rules` | `CrudRule[]` | Règles de validation préalables (Before Rules & Moteur de diff) |
+| `rules` | `CrudRules<TRepo>` | Autorisation par opération, règles préalables et mutations `preWrite` |
+| `hooks` | `CrudHooks<TRepo>` | Hooks post-écriture (`afterCreate`, `afterUpdate`, `afterDelete`, `afterBatch`) |
 | `pageSize` | `number` | Taille de page par défaut |
 
 ---
@@ -197,6 +199,112 @@ repos: {
 ```
 
 Si une règle retourne `false` ou un message d'erreur textuel, la mutation est bloquée et l'API répond avec une erreur `HTTP 403 Forbidden` sans écrire dans Firestore.
+
+---
+
+## Hooks de cycle de vie, Mutations & Effets (`hooks`)
+
+Alors que `rules` gère l'autorisation et les validations préalables, `hooks` prend en charge les **mutations pré-écriture** et les **effets de bord post-écriture** avec inférence complète du type de modèle de chaque repository :
+
+- **`beforeCreate`** (`POST /:repoName` & batch `create`) : exécuté après validation et `rules.create`. Permet de muter `ctx.body` par référence (normalisation, champs dérivés serveur).
+- **`beforeUpdate`** (`PUT/PATCH /:repoName/:id` & batch `update`) : exécuté après validation et `rules.update`. Permet de muter `ctx.body` par référence ; le `diff` est **recalculé ensuite** pour `afterUpdate` / `afterBatch`.
+- **`afterCreate`** (`POST /:repoName`) : reçoit `{ user, doc, id, pathArgs, params, c }`. Peut retourner un `Partial<T>` non vide pour patcher automatiquement le document créé via `repo.update(...pathArgs, changes)` et renvoyer le document final dans la réponse HTTP 201.
+- **`afterUpdate`** (`PUT/PATCH /:repoName/:id`) : reçoit `{ user, before, after, body, diff, id, pathArgs, params, c }`. Le `diff` est **recalculé après `rules.update` et `beforeUpdate`** afin d'inclure les champs ajoutés ou modifiés en pré-écriture. Peut retourner un `Partial<T>` non vide pour appliquer un patch complémentaire sur le document courant et renvoyer le document final dans la réponse HTTP 200.
+- **`afterDelete`** (`DELETE /:repoName/:id`) : reçoit `{ user, doc, id, pathArgs, params, c }` où `doc` correspond au snapshot capturé avant la suppression.
+- **`afterBatch`** (`POST /:repoName/batch`) : appelé **une seule fois après `batch.commit()`** avec `{ user, created, updated, deleted, params, c }` (chaque item `updated` inclut son `diff` recalculé après les mutations pré-écriture). Si `afterBatch` est absent, le serveur fallback automatiquement en appelant `afterCreate` / `afterUpdate` / `afterDelete` séquentiellement sur chaque item commité.
+- **`onAfterError`** : callback d'erreur par repository `(err, phase) => void` déclenché si un hook `after*` échoue (en complément de `onHookError` au niveau serveur).
+
+### Helpers intégrés (`mutations` & `effects`)
+
+Alignés sur `createRules` / `applyRules` / `createBeforeRules`, des builders déclaratifs sont prêts à brancher sur `hooks` :
+
+- **Mutations pré-écriture** : `createMutations`, `applyMutations`, `createBeforeCreateMutations`, `createBeforeUpdateMutations` (indexées par champ du modèle + clé wildcard `"*"`, avec filtre optionnel `operations: ["create"] | ["update"]`).
+- **Effets post-écriture** : `createEffects`, `applyEffects`, `createAfterUpdateEffects` (indexés par champ du modèle + clé wildcard `"*"`, isolation des erreurs par règle via `onRuleError` et agrégation automatique de `changesNeeded`).
+
+```typescript
+import {
+  createAfterUpdateEffects,
+  createBeforeCreateMutations,
+  createBeforeUpdateMutations,
+  createEffects,
+  createMutations,
+  withActor,
+} from "@lpdjs/firestore-repo-service";
+
+const eventMutations = createMutations<PreventionEvent>({
+  proId: [
+    {
+      description: "Passe le statut à accepted dès qu'un pro est assigné",
+      operations: ["update"],
+      mutation: ({ body, diff }) => {
+        if (diff.changes.proId) {
+          body.status = "accepted";
+          body.publicationStatus = "toRepublish";
+        }
+      },
+    },
+  ],
+  "*": [
+    ({ body }) => {
+      if (typeof body.title === "string") body.title = body.title.trim();
+    },
+  ],
+});
+
+const eventEffects = createEffects<PreventionEvent, { after: PreventionEvent }>({
+  status: [
+    {
+      description: "Notification lors de l'acceptation",
+      rule: ({ diff }) => diff.changes.status === "accepted",
+      handler: async ({ after }) => {
+        await notifyAssignment(after);
+        return { notifiedAt: new Date() }; // patch complémentaire optionnel
+      },
+    },
+  ],
+});
+
+export const api = servers.crud({
+  basePath: "/api",
+  onHookError: ({ hook, repoName, id, error }) => {
+    logger.error(`[CRUD ${hook}] erreur sur ${repoName}/${id ?? "batch"}`, error);
+  },
+  repos: {
+    preventionEvents: {
+      path: "prevention/prev_rules/prev_workshops/{workshopId}/prev_events",
+      hooks: {
+        beforeCreate: createBeforeCreateMutations(eventMutations),
+        beforeUpdate: createBeforeUpdateMutations(eventMutations),
+        afterUpdate: createAfterUpdateEffects(
+          eventEffects,
+          (ctx) => ({ after: ctx.after }),
+          {
+            onRuleError: (r) =>
+              logger.error(`[afterUpdate] Effet en échec : ${r.description}`, r.error),
+          },
+        ),
+        afterBatch: async ({ updated }) => {
+          // Exécuté UNE SEULE FOIS après batch.commit() — idéal pour dédupliquer
+          const workshopIds = new Set(updated.map((u) => u.pathArgs[0]));
+          await withActor({ userId: "system" }, async () => {
+            for (const wid of workshopIds) {
+              await recalculateWorkshop(wid);
+            }
+          });
+        },
+        onAfterError: (err, phase) => {
+          logger.error(`[preventionEvents:${phase}]`, err);
+        },
+      },
+    },
+  },
+});
+```
+
+**Garanties d'exécution :**
+- Chaque hook est **`await` avant l'envoi de la réponse HTTP** (indispensable en Cloud Functions v2 où le CPU est throttlé dès la réponse envoyée).
+- Les erreurs levées par les hooks `after*` (ou par le patch secondaire `changesNeeded`) sont **interceptées et transmises à `hooks.onAfterError` / `onHookError`** (fallback sur le `logger` Hono puis `console.error`) afin de ne jamais renvoyer un HTTP 500 trompeur alors que l'écriture Firestore a réussi.
+- Le contexte `AsyncLocalStorage` d'`actorResolver` reste actif pendant toute la durée du hook : les écritures en cascade héritent automatiquement du `_historyMeta` de l'acteur HTTP, ou peuvent être surchargées avec `withActor({ userId: "system" }, ...)`.
 
 ---
 
