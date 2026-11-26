@@ -308,6 +308,35 @@ export const api = servers.crud({
 
 ---
 
+## Diffusion automatique des headers d'historique dans OpenAPI (`historyHeaders`)
+
+Lorsqu'un repository active l'historique shadow (`history: { enabled: true }` avec `autoInjectMeta !== false`), le générateur OpenAPI 3.1 CRUD ajoute automatiquement les en-têtes d'audit optionnels (`X-History-Reason`, `X-History-Comment`, ou les noms personnalisés configurés dans `actorResolver` / `createActorResolver`) en paramètres `in: "header"` sur les endpoints d'écriture (`POST /:repo`, `PUT /:repo/:id`, `PATCH /:repo/:id`, `POST /:repo/batch`).
+
+- Les repositories sans historique shadow actif (ainsi que les endpoints de lecture et `DELETE`) restent inchangés.
+- Les champs désactivés dans `history.shadow.fields` (ex. `comment: false`) ou dans `actorResolver` (`commentHeader: false`) sont automatiquement omis.
+- Le header CORS `Access-Control-Allow-Headers` est synchronisé dynamiquement avec les headers personnalisés de `actorResolver` et `extraHeaders`.
+- Personnalisation ou désactivation via `openapi.historyHeaders` :
+
+```typescript
+export const api = servers.crud({
+  basePath: "/api",
+  openapi: {
+    title: "Mon API CRUD",
+    historyHeaders: {
+      // En-têtes supplémentaires optionnels (string ou descripteur complet)
+      extraHeaders: [
+        "X-App-Source",
+        { name: "X-Correlation-Id", description: "Identifiant de trace client" },
+      ],
+    },
+    // Ou `historyHeaders: false` pour désactiver l'émission dans OpenAPI
+  },
+  repos: { ... },
+});
+```
+
+---
+
 ## Détection automatique d'index manquant (`indexesError` & HTTP 424)
 
 Lorsqu'une requête filtrée ou complexe nécessite un index composite non créé dans Firestore, le serveur CRUD intercepte automatiquement l'erreur `FAILED_PRECONDITION` de Firestore :

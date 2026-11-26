@@ -110,6 +110,8 @@ export type {
   MutationContext,
   MutationRule,
   MutationsMap,
+  OpenAPIHeaderParamSpec,
+  OpenAPIHistoryHeadersConfig,
   PreWriteMutation,
   PreWriteMutationFn,
   QueryRequestBody,

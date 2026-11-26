@@ -308,6 +308,35 @@ export const api = servers.crud({
 
 ---
 
+## Automatic History Audit Headers in OpenAPI (`historyHeaders`)
+
+When a repository has shadow history enabled (`history: { enabled: true }` with `autoInjectMeta !== false`), the CRUD OpenAPI 3.1 generator automatically exposes the optional audit headers (`X-History-Reason`, `X-History-Comment`, or the custom header names configured in `actorResolver` / `createActorResolver`) as `in: "header"` parameters on write endpoints (`POST /:repo`, `PUT /:repo/:id`, `PATCH /:repo/:id`, `POST /:repo/batch`).
+
+- Repositories without active shadow history (and read/delete endpoints) remain untouched.
+- Disabled shadow fields (e.g. `history.shadow.fields.comment = false`) or disabled resolver headers (`commentHeader: false`) are automatically omitted.
+- CORS `Access-Control-Allow-Headers` is automatically kept in sync with any custom `actorResolver` header names and `extraHeaders`.
+- Customize or opt out via `openapi.historyHeaders`:
+
+```typescript
+export const api = servers.crud({
+  basePath: "/api",
+  openapi: {
+    title: "My CRUD API",
+    historyHeaders: {
+      // Optional extra headers (string shorthand or full descriptor)
+      extraHeaders: [
+        "X-App-Source",
+        { name: "X-Correlation-Id", description: "Client trace identifier" },
+      ],
+    },
+    // Or set `historyHeaders: false` to omit history headers from OpenAPI
+  },
+  repos: { ... },
+});
+```
+
+---
+
 ## Missing Index Detection (`indexesError` & HTTP 424)
 
 When a complex filter or compound query requires a composite index that has not yet been built in Firestore, the CRUD server automatically catches the Firestore `FAILED_PRECONDITION` error:

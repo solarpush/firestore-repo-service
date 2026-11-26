@@ -71,6 +71,22 @@ export interface ActorResolverFieldConfig {
  */
 export type ActorResolverOption = ActorResolver | ActorResolverFieldConfig;
 
+/** Canonical default HTTP header name for change reason. */
+export const DEFAULT_HISTORY_REASON_HEADER = "X-History-Reason";
+
+/** Canonical default HTTP header name for change comment. */
+export const DEFAULT_HISTORY_COMMENT_HEADER = "X-History-Comment";
+
+/** Resolved history audit header names exposed by an `actorResolver`. */
+export interface ResolvedHistoryHeaderNames {
+  reasonHeader: string | false;
+  commentHeader: string | false;
+}
+
+const ACTOR_RESOLVER_HEADERS_SYMBOL = Symbol.for(
+  "@lpdjs/firestore-repo-service:actorResolverHeaders",
+);
+
 interface ActorStore {
   c?: Context;
   resolver?: ActorResolver;
@@ -145,9 +161,17 @@ export function createActorResolver(
     config.commentHeader === undefined
       ? "x-history-comment"
       : config.commentHeader;
+  const displayReasonHeader: string | false =
+    config.reasonHeader === undefined
+      ? DEFAULT_HISTORY_REASON_HEADER
+      : config.reasonHeader;
+  const displayCommentHeader: string | false =
+    config.commentHeader === undefined
+      ? DEFAULT_HISTORY_COMMENT_HEADER
+      : config.commentHeader;
   const extrasFn = config.extras;
 
-  return (c: Context): HistoryActor | null => {
+  const resolver: ActorResolver = (c: Context): HistoryActor | null => {
     let user: Record<string, unknown> | null = null;
     const getFn = (c as any)?.get;
     if (typeof getFn === "function") {
@@ -182,6 +206,53 @@ export function createActorResolver(
       ...(comment !== undefined ? { comment } : {}),
       ...(extras ? { extras } : {}),
     };
+  };
+
+  Object.defineProperty(resolver, ACTOR_RESOLVER_HEADERS_SYMBOL, {
+    value: {
+      reasonHeader: displayReasonHeader,
+      commentHeader: displayCommentHeader,
+    } satisfies ResolvedHistoryHeaderNames,
+    enumerable: false,
+    configurable: false,
+  });
+
+  return resolver;
+}
+
+/**
+ * Inspect an {@link ActorResolverOption} (declarative config object, resolver
+ * created via {@link createActorResolver}, custom function, or `undefined`)
+ * and return the effective history audit header names for OpenAPI / CORS.
+ */
+export function getActorResolverHeaders(
+  option?: ActorResolverOption,
+): ResolvedHistoryHeaderNames {
+  if (!option) {
+    return {
+      reasonHeader: DEFAULT_HISTORY_REASON_HEADER,
+      commentHeader: DEFAULT_HISTORY_COMMENT_HEADER,
+    };
+  }
+  if (typeof option === "function") {
+    const meta = (option as any)[ACTOR_RESOLVER_HEADERS_SYMBOL] as
+      | ResolvedHistoryHeaderNames
+      | undefined;
+    if (meta) return { ...meta };
+    return {
+      reasonHeader: DEFAULT_HISTORY_REASON_HEADER,
+      commentHeader: DEFAULT_HISTORY_COMMENT_HEADER,
+    };
+  }
+  return {
+    reasonHeader:
+      option.reasonHeader === undefined
+        ? DEFAULT_HISTORY_REASON_HEADER
+        : option.reasonHeader,
+    commentHeader:
+      option.commentHeader === undefined
+        ? DEFAULT_HISTORY_COMMENT_HEADER
+        : option.commentHeader,
   };
 }
 

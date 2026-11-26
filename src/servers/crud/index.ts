@@ -4,10 +4,17 @@
  * Creates a REST API server for CRUD operations on Firestore repositories using HonoServer.
  */
 import type { HttpsOptions } from "firebase-functions/v2/https";
+import { resolveShadowConfig } from "../../history/inject";
 import type { ConfiguredRepository } from "../../repositories/types";
+import { getActorResolverHeaders } from "../../shared/actor-context";
 import { createCrudHandlers } from "./handlers";
 import { generateOpenAPISpec, type OpenAPIDocument } from "./openapi";
-import type { CrudRepoEntry, CrudRepoRegistry, CrudServerOptions } from "./types";
+import type {
+  CrudRepoEntry,
+  CrudRepoRegistry,
+  CrudServerOptions,
+  OpenAPIHistoryHeadersConfig,
+} from "./types";
 import { HonoServer } from "../hono/server";
 import type { AnyRouteDef } from "../hono/types";
 import { getLinkBase } from "../utils/link-base";
@@ -84,6 +91,18 @@ export function createCrudServer<
       new Set([...baseSystemKeys, ...historyIdentityKeys]),
     );
 
+    const historyConfig = (cfg.repo as any)._historyConfig;
+    const activeShadow =
+      historyConfig?.enabled && historyConfig.autoInjectMeta !== false
+        ? resolveShadowConfig(historyConfig)
+        : null;
+    const historyHeaders = activeShadow
+      ? {
+          reason: activeShadow.fields.reason !== false,
+          comment: activeShadow.fields.comment !== false,
+        }
+      : undefined;
+
     const entry: CrudRepoEntry = {
       name,
       path: cfg.path,
@@ -107,6 +126,7 @@ export function createCrudServer<
       validate: cfg.validate as CrudRepoEntry["validate"],
       rules: cfg.rules,
       hooks: cfg.hooks,
+      ...(historyHeaders ? { historyHeaders } : {}),
     };
 
     registry[name] = entry;
@@ -123,12 +143,60 @@ export function createCrudServer<
 
   const openapi = options.openapi;
   const openapiOpts = openapi && typeof openapi === "object" ? openapi : {};
+  const resolvedActorHeaders = getActorResolverHeaders(options.actorResolver);
+  const effectiveOpenApiHistoryHeaders: false | OpenAPIHistoryHeadersConfig =
+    openapiOpts.historyHeaders === false
+      ? false
+      : {
+          reasonHeader:
+            openapiOpts.historyHeaders?.reasonHeader !== undefined
+              ? openapiOpts.historyHeaders.reasonHeader
+              : resolvedActorHeaders.reasonHeader,
+          commentHeader:
+            openapiOpts.historyHeaders?.commentHeader !== undefined
+              ? openapiOpts.historyHeaders.commentHeader
+              : resolvedActorHeaders.commentHeader,
+          ...(openapiOpts.historyHeaders?.extraHeaders
+            ? { extraHeaders: openapiOpts.historyHeaders.extraHeaders }
+            : {}),
+        };
+
+  // Build CORS Access-Control-Allow-Headers dynamically so custom actorResolver
+  // header names & declared extraHeaders work seamlessly from browsers / Scalar UI.
+  const corsAllowHeaders = (() => {
+    const out: string[] = ["Content-Type", "Authorization"];
+    const seen = new Set(out.map((h) => h.toLowerCase()));
+    const addHeader = (h: string | false | undefined) => {
+      if (typeof h !== "string") return;
+      const trimmed = h.trim();
+      if (!trimmed || seen.has(trimmed.toLowerCase())) return;
+      seen.add(trimmed.toLowerCase());
+      out.push(trimmed);
+    };
+    addHeader(resolvedActorHeaders.reasonHeader);
+    addHeader(resolvedActorHeaders.commentHeader);
+    if (
+      openapiOpts.historyHeaders &&
+      typeof openapiOpts.historyHeaders === "object"
+    ) {
+      addHeader(openapiOpts.historyHeaders.reasonHeader);
+      addHeader(openapiOpts.historyHeaders.commentHeader);
+      if (openapiOpts.historyHeaders.extraHeaders) {
+        for (const extra of openapiOpts.historyHeaders.extraHeaders) {
+          addHeader(typeof extra === "string" ? extra : extra?.name);
+        }
+      }
+    }
+    return out.join(", ");
+  })();
+
   let _specCache: OpenAPIDocument | null = null;
   function getSpec(): OpenAPIDocument {
     if (!_specCache) {
       _specCache = generateOpenAPISpec(registry, base, {
         ...openapiOpts,
         auth: openapiOpts.auth ?? false,
+        historyHeaders: effectiveOpenApiHistoryHeaders,
       });
     }
     return _specCache;
@@ -208,8 +276,7 @@ export function createCrudServer<
         if (c.req.method === "OPTIONS") {
           return c.text("", 204 as any, {
             "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-            "Access-Control-Allow-Headers":
-              "Content-Type, Authorization, X-History-Reason, X-History-Comment",
+            "Access-Control-Allow-Headers": corsAllowHeaders,
             "Access-Control-Max-Age": "86400",
             "Access-Control-Allow-Origin": "*",
             "Access-Control-Allow-Credentials": "true",
@@ -307,6 +374,8 @@ export type {
   MutationContext,
   MutationRule,
   MutationsMap,
+  OpenAPIHeaderParamSpec,
+  OpenAPIHistoryHeadersConfig,
   PreWriteMutation,
   PreWriteMutationFn,
   QueryRequestBody,

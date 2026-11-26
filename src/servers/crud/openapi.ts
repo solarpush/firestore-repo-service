@@ -9,7 +9,17 @@
 
 import { z } from "zod";
 import { getOpenApiMetadata } from "@asteasolutions/zod-to-openapi";
-import type { CrudRepoEntry, CrudRepoRegistry, OpenAPISpecOptions } from "./types";
+import { resolveShadowConfig } from "../../history/inject";
+import {
+  DEFAULT_HISTORY_COMMENT_HEADER,
+  DEFAULT_HISTORY_REASON_HEADER,
+} from "../../shared/actor-context";
+import type {
+  CrudRepoEntry,
+  CrudRepoRegistry,
+  OpenAPIHistoryHeadersConfig,
+  OpenAPISpecOptions,
+} from "./types";
 
 export type { OpenAPISpecOptions };
 
@@ -757,6 +767,93 @@ function buildTypedQueryBodySchema(entry: CrudRepoEntry): Record<string, unknown
 }
 
 // ---------------------------------------------------------------------------
+// History audit header parameters (auto-detected per repo)
+// ---------------------------------------------------------------------------
+
+function resolveEntryHistoryFlags(
+  entry: CrudRepoEntry,
+): { reason: boolean; comment: boolean } | null {
+  if (entry.historyHeaders) {
+    return entry.historyHeaders;
+  }
+  const historyConfig = (entry.repo as any)?._historyConfig;
+  if (!historyConfig?.enabled || historyConfig.autoInjectMeta === false) {
+    return null;
+  }
+  const shadow = resolveShadowConfig(historyConfig);
+  if (!shadow) return null;
+  return {
+    reason: shadow.fields.reason !== false,
+    comment: shadow.fields.comment !== false,
+  };
+}
+
+function buildHistoryHeaderParams(
+  entry: CrudRepoEntry,
+  historyHeadersOpt: false | OpenAPIHistoryHeadersConfig | undefined,
+): Record<string, unknown>[] {
+  if (historyHeadersOpt === false) return [];
+  const flags = resolveEntryHistoryFlags(entry);
+  if (!flags) return [];
+
+  const reasonHeader =
+    historyHeadersOpt?.reasonHeader === undefined
+      ? DEFAULT_HISTORY_REASON_HEADER
+      : historyHeadersOpt.reasonHeader;
+  const commentHeader =
+    historyHeadersOpt?.commentHeader === undefined
+      ? DEFAULT_HISTORY_COMMENT_HEADER
+      : historyHeadersOpt.commentHeader;
+
+  const params: Record<string, unknown>[] = [];
+  const seenLower = new Set<string>();
+
+  if (flags.reason && typeof reasonHeader === "string" && reasonHeader.trim()) {
+    const name = reasonHeader.trim();
+    seenLower.add(name.toLowerCase());
+    params.push({
+      name,
+      in: "header",
+      required: false,
+      schema: { type: "string" },
+      description: "Optional reason recorded in the document's change history",
+    });
+  }
+
+  if (flags.comment && typeof commentHeader === "string" && commentHeader.trim()) {
+    const name = commentHeader.trim();
+    if (!seenLower.has(name.toLowerCase())) {
+      seenLower.add(name.toLowerCase());
+      params.push({
+        name,
+        in: "header",
+        required: false,
+        schema: { type: "string" },
+        description: "Optional comment recorded in the document's change history",
+      });
+    }
+  }
+
+  if (historyHeadersOpt?.extraHeaders?.length) {
+    for (const extra of historyHeadersOpt.extraHeaders) {
+      const spec = typeof extra === "string" ? { name: extra } : extra;
+      const name = spec?.name?.trim();
+      if (!name || seenLower.has(name.toLowerCase())) continue;
+      seenLower.add(name.toLowerCase());
+      params.push({
+        name,
+        in: "header",
+        required: spec.required ?? false,
+        schema: spec.schema ?? { type: "string" },
+        ...(spec.description ? { description: spec.description } : {}),
+      });
+    }
+  }
+
+  return params;
+}
+
+// ---------------------------------------------------------------------------
 // Path generation per repo entry
 // ---------------------------------------------------------------------------
 
@@ -768,6 +865,7 @@ function buildPathsForEntry(
   updateSchemaName: string | null,
   patchSchemaName: string | null = null,
   querySchemaName: string = "QueryRequestBody",
+  historyHeaderParams: Record<string, unknown>[] = [],
 ): Record<string, Record<string, OpenAPIOperation>> {
   const paths: Record<string, Record<string, OpenAPIOperation>> = {};
   const tag = entry.name;
@@ -788,6 +886,9 @@ function buildPathsForEntry(
       operationId: `create${capitalize(entry.name)}`,
       summary: `Create a ${singularize(entry.name)}`,
       tags: [tag],
+      ...(historyHeaderParams.length > 0
+        ? { parameters: [...historyHeaderParams] }
+        : {}),
       requestBody: {
         required: true,
         content: {
@@ -835,6 +936,9 @@ function buildPathsForEntry(
       operationId: `batch${capitalize(entry.name)}`,
       summary: `Execute batch operations on ${entry.name}`,
       tags: [tag],
+      ...(historyHeaderParams.length > 0
+        ? { parameters: [...historyHeaderParams] }
+        : {}),
       requestBody: {
         required: true,
         content: {
@@ -891,7 +995,7 @@ function buildPathsForEntry(
     operationId: `update${capitalize(singularize(entry.name))}`,
     summary: `Update a ${singularize(entry.name)} (full replace)`,
     tags: [tag],
-    parameters: [idParam],
+    parameters: [idParam, ...historyHeaderParams],
     requestBody: {
       required: true,
       content: {
@@ -914,7 +1018,7 @@ function buildPathsForEntry(
     operationId: `patch${capitalize(singularize(entry.name))}`,
     summary: `Partially update a ${singularize(entry.name)}`,
     tags: [tag],
-    parameters: [idParam],
+    parameters: [idParam, ...historyHeaderParams],
     requestBody: {
       required: true,
       content: {
@@ -1174,6 +1278,10 @@ export function generateOpenAPISpec(
     };
 
     // Build paths
+    const historyHeaderParams = buildHistoryHeaderParams(
+      entry,
+      options.historyHeaders,
+    );
     const entryPaths = buildPathsForEntry(
       entry,
       base,
@@ -1182,6 +1290,7 @@ export function generateOpenAPISpec(
       updateSchemaName,
       patchSchemaName,
       queryName,
+      historyHeaderParams,
     );
     Object.assign(allPaths, entryPaths);
 

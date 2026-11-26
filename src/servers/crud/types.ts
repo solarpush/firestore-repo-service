@@ -15,6 +15,38 @@ import type { HonoServerOptions } from "../hono/types";
 // ---------------------------------------------------------------------------
 
 /**
+ * Descriptor for an extra custom HTTP header parameter emitted in OpenAPI 3.1
+ * (e.g. a custom header read by `actorResolver.extras`).
+ */
+export interface OpenAPIHeaderParamSpec {
+  /** HTTP header name (e.g. `"X-App-Source"`). */
+  name: string;
+  /** Optional description displayed in Scalar / OpenAPI docs. */
+  description?: string;
+  /** Whether the header is required (default: `false`). */
+  required?: boolean;
+  /** Optional JSON Schema for the header value (default: `{ type: "string" }`). */
+  schema?: Record<string, unknown>;
+}
+
+/**
+ * Configuration controlling which history audit headers (`in: "header"`) are
+ * emitted on write endpoints (`POST`, `PUT`, `PATCH`, `POST /batch`) for
+ * repositories with active shadow history (`history.enabled: true`).
+ */
+export interface OpenAPIHistoryHeadersConfig {
+  /** Header name for change reason, or `false` to omit. Default: auto-detected from `actorResolver` (`"X-History-Reason"`). */
+  reasonHeader?: string | false;
+  /** Header name for change comment, or `false` to omit. Default: auto-detected from `actorResolver` (`"X-History-Comment"`). */
+  commentHeader?: string | false;
+  /**
+   * Optional extra headers (string shorthand or full descriptor) to emit alongside
+   * history headers on history-enabled write endpoints (e.g. headers read by `actorResolver.extras`).
+   */
+  extraHeaders?: Array<string | OpenAPIHeaderParamSpec>;
+}
+
+/**
  * Options to control OpenAPI 3.1 spec generation for the CRUD server.
  * Defined here (rather than in `./openapi`) to avoid a circular import:
  * `openapi.ts` imports types from this module.
@@ -36,6 +68,16 @@ export interface OpenAPISpecOptions {
   docsPath?: string | false;
   /** Auth guards for the docs UI (same as HonoServer DocsAuthExtension or middleware) */
   docsAuth?: import("../hono/types").OpenAPIConfig["docsAuth"];
+  /**
+   * Control automatic emission of history audit header parameters (`X-History-Reason`,
+   * `X-History-Comment`, or custom names from `actorResolver`) on write operations
+   * (`POST`, `PUT`, `PATCH`, `POST /batch`) for repositories with active shadow history.
+   *
+   * - Omitted: auto-detected from `actorResolver`.
+   * - `false`: disable emitting history headers in the OpenAPI spec.
+   * - Object: override `reasonHeader` / `commentHeader` and/or declare `extraHeaders`.
+   */
+  historyHeaders?: false | OpenAPIHistoryHeadersConfig;
 }
 
 // ---------------------------------------------------------------------------
@@ -795,6 +837,15 @@ export interface CrudRepoEntry {
   rules?: AnyCrudRules;
   /** Post-write lifecycle hooks (see {@link CrudHooks}). */
   hooks?: AnyCrudHooks;
+  /**
+   * Active history shadow header flags (auto-detected when `history.enabled`
+   * is true, `autoInjectMeta !== false`, and shadow storage is active).
+   * Used by OpenAPI generation to emit optional audit headers on write endpoints.
+   */
+  historyHeaders?: {
+    reason: boolean;
+    comment: boolean;
+  };
 }
 
 export type CrudRepoRegistry = Record<string, CrudRepoEntry>;

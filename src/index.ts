@@ -81,7 +81,10 @@ export type { DateHandlingMode } from "./shared/date-config";
 export {
   createActorContextMiddleware,
   createActorResolver,
+  DEFAULT_HISTORY_COMMENT_HEADER,
+  DEFAULT_HISTORY_REASON_HEADER,
   defaultActorResolver,
+  getActorResolverHeaders,
   getCurrentActor,
   setRequestActorMeta,
   withActor,
@@ -91,6 +94,7 @@ export type {
   ActorResolverFieldConfig,
   ActorResolverOption,
   HistoryActor,
+  ResolvedHistoryHeaderNames,
 } from "./shared/actor-context";
 export { DEFAULT_HISTORY_SHADOW_KEY } from "./history/types";
 export type {
@@ -596,6 +600,8 @@ export type {
   MutationContext,
   MutationRule,
   MutationsMap,
+  OpenAPIHeaderParamSpec,
+  OpenAPIHistoryHeadersConfig,
   PreWriteMutation,
   PreWriteMutationFn,
   QueryRequestBody,
