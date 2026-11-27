@@ -1,5 +1,375 @@
-import type { Query, QuerySnapshot } from "firebase-admin/firestore";
+import type {
+  Query,
+  QueryDocumentSnapshot,
+  QuerySnapshot,
+} from "firebase-admin/firestore";
 import type { QueryOptions, WhereClause } from "./shared/types";
+
+const DOCUMENT_ID_FIELD = "__name__";
+const INEQUALITY_OPERATORS = new Set<string>([
+  "<",
+  "<=",
+  ">",
+  ">=",
+  "!=",
+  "not-in",
+]);
+
+interface SortOrder {
+  field: string;
+  direction: "asc" | "desc";
+}
+
+const enum FirestoreTypeOrder {
+  UNDEFINED = -1,
+  NULL = 0,
+  BOOLEAN = 1,
+  NUMBER = 2,
+  TIMESTAMP = 3,
+  STRING = 4,
+  BYTES = 5,
+  REFERENCE = 6,
+  GEO_POINT = 7,
+  ARRAY = 8,
+  OBJECT = 9,
+}
+
+const MIN_SURROGATE = 0xd800;
+const MAX_SURROGATE = 0xdfff;
+
+function isSurrogate(code: number): boolean {
+  return code >= MIN_SURROGATE && code <= MAX_SURROGATE;
+}
+
+/**
+ * Compare strings in Firestore's UTF-8 byte order (surrogate-aware).
+ */
+function compareUtf8Strings(left: string, right: string): number {
+  const len = Math.min(left.length, right.length);
+  for (let i = 0; i < len; i++) {
+    const lCode = left.charCodeAt(i);
+    const rCode = right.charCodeAt(i);
+    if (lCode !== rCode) {
+      const lSurrogate = isSurrogate(lCode);
+      const rSurrogate = isSurrogate(rCode);
+      if (lSurrogate === rSurrogate) {
+        return lCode < rCode ? -1 : 1;
+      }
+      return lSurrogate ? 1 : -1;
+    }
+  }
+  return left.length < right.length ? -1 : left.length > right.length ? 1 : 0;
+}
+
+function isNumericIdSegment(segment: string): boolean {
+  return (
+    segment.length > 6 &&
+    segment.startsWith("__id") &&
+    segment.endsWith("__") &&
+    /^-?\d+$/.test(segment.slice(4, -2))
+  );
+}
+
+function comparePathSegments(lhs: string, rhs: string): number {
+  const isLhsNum = isNumericIdSegment(lhs);
+  const isRhsNum = isNumericIdSegment(rhs);
+  if (isLhsNum && !isRhsNum) return -1;
+  if (!isLhsNum && isRhsNum) return 1;
+  if (isLhsNum && isRhsNum) {
+    const lNum = BigInt(lhs.slice(4, -2));
+    const rNum = BigInt(rhs.slice(4, -2));
+    return lNum < rNum ? -1 : lNum > rNum ? 1 : 0;
+  }
+  return compareUtf8Strings(lhs, rhs);
+}
+
+/**
+ * Compare Firestore document paths segment by segment (matching Path.compareTo).
+ */
+function compareDocumentPaths(leftPath: string, rightPath: string): number {
+  const leftSegments = leftPath.split("/");
+  const rightSegments = rightPath.split("/");
+  const len = Math.min(leftSegments.length, rightSegments.length);
+  for (let i = 0; i < len; i++) {
+    const cmp = comparePathSegments(leftSegments[i]!, rightSegments[i]!);
+    if (cmp !== 0) return cmp;
+  }
+  return leftSegments.length < rightSegments.length
+    ? -1
+    : leftSegments.length > rightSegments.length
+      ? 1
+      : 0;
+}
+
+function compareFieldPaths(leftField: string, rightField: string): number {
+  const leftParts = leftField.split(".");
+  const rightParts = rightField.split(".");
+  const len = Math.min(leftParts.length, rightParts.length);
+  for (let i = 0; i < len; i++) {
+    const cmp = compareUtf8Strings(leftParts[i]!, rightParts[i]!);
+    if (cmp !== 0) return cmp;
+  }
+  return leftParts.length < rightParts.length
+    ? -1
+    : leftParts.length > rightParts.length
+      ? 1
+      : 0;
+}
+
+/**
+ * Compare numbers using Firestore semantics (NaN < all numbers, -0 === +0).
+ */
+function compareNumbers(left: number, right: number): number {
+  if (left < right) return -1;
+  if (left > right) return 1;
+  if (left === right) return 0;
+  if (Number.isNaN(left)) return Number.isNaN(right) ? 0 : -1;
+  return 1;
+}
+
+function extractTimestamp(
+  val: unknown,
+): { seconds: number; nanos: number } | null {
+  if (val instanceof Date) {
+    const ms = val.getTime();
+    if (Number.isNaN(ms)) return { seconds: Number.NaN, nanos: 0 };
+    const seconds = Math.floor(ms / 1000);
+    const millisRem = ((ms % 1000) + 1000) % 1000;
+    return { seconds, nanos: millisRem * 1_000_000 };
+  }
+  if (typeof val === "object" && val !== null) {
+    const v = val as Record<string, unknown>;
+    if (
+      typeof v.seconds === "number" &&
+      typeof v.nanoseconds === "number" &&
+      typeof v.toDate === "function"
+    ) {
+      return { seconds: v.seconds, nanos: v.nanoseconds };
+    }
+    if (
+      typeof v._seconds === "number" &&
+      typeof v._nanoseconds === "number" &&
+      Object.keys(v).length === 2
+    ) {
+      return { seconds: v._seconds, nanos: v._nanoseconds };
+    }
+  }
+  return null;
+}
+
+function isDocumentReference(val: unknown): val is { path: string } {
+  if (typeof val !== "object" || val === null) return false;
+  const v = val as Record<string, unknown>;
+  return (
+    typeof v.path === "string" &&
+    typeof v.id === "string" &&
+    typeof v.firestore === "object" &&
+    v.firestore !== null
+  );
+}
+
+function isGeoPoint(
+  val: unknown,
+): val is { latitude: number; longitude: number } {
+  if (typeof val !== "object" || val === null) return false;
+  const v = val as Record<string, unknown>;
+  return (
+    typeof v.latitude === "number" &&
+    typeof v.longitude === "number" &&
+    typeof v.isEqual === "function"
+  );
+}
+
+function getValueTypeOrder(val: unknown): FirestoreTypeOrder {
+  if (val === undefined) return FirestoreTypeOrder.UNDEFINED;
+  if (val === null) return FirestoreTypeOrder.NULL;
+  const t = typeof val;
+  if (t === "boolean") return FirestoreTypeOrder.BOOLEAN;
+  if (t === "number" || t === "bigint") return FirestoreTypeOrder.NUMBER;
+  if (t === "string") return FirestoreTypeOrder.STRING;
+  if (val instanceof Uint8Array) return FirestoreTypeOrder.BYTES;
+  if (extractTimestamp(val) !== null) return FirestoreTypeOrder.TIMESTAMP;
+  if (isDocumentReference(val)) return FirestoreTypeOrder.REFERENCE;
+  if (isGeoPoint(val)) return FirestoreTypeOrder.GEO_POINT;
+  if (Array.isArray(val)) return FirestoreTypeOrder.ARRAY;
+  return FirestoreTypeOrder.OBJECT;
+}
+
+function compareBytes(left: Uint8Array, right: Uint8Array): number {
+  const len = Math.min(left.length, right.length);
+  for (let i = 0; i < len; i++) {
+    const l = left[i]!;
+    const r = right[i]!;
+    if (l !== r) return l < r ? -1 : 1;
+  }
+  return left.length < right.length ? -1 : left.length > right.length ? 1 : 0;
+}
+
+/**
+ * Compare two JavaScript / Firestore values following Firestore's backend sort order.
+ */
+function compareFirestoreValues(left: unknown, right: unknown): number {
+  const leftType = getValueTypeOrder(left);
+  const rightType = getValueTypeOrder(right);
+  if (leftType !== rightType) {
+    return leftType < rightType ? -1 : 1;
+  }
+
+  switch (leftType) {
+    case FirestoreTypeOrder.UNDEFINED:
+    case FirestoreTypeOrder.NULL:
+      return 0;
+    case FirestoreTypeOrder.BOOLEAN:
+      return left === right ? 0 : left ? 1 : -1;
+    case FirestoreTypeOrder.NUMBER:
+      return compareNumbers(Number(left), Number(right));
+    case FirestoreTypeOrder.TIMESTAMP: {
+      const lTs = extractTimestamp(left)!;
+      const rTs = extractTimestamp(right)!;
+      const secCmp = compareNumbers(lTs.seconds, rTs.seconds);
+      return secCmp !== 0 ? secCmp : compareNumbers(lTs.nanos, rTs.nanos);
+    }
+    case FirestoreTypeOrder.STRING:
+      return compareUtf8Strings(left as string, right as string);
+    case FirestoreTypeOrder.BYTES:
+      return compareBytes(left as Uint8Array, right as Uint8Array);
+    case FirestoreTypeOrder.REFERENCE:
+      return compareDocumentPaths(
+        (left as { path: string }).path,
+        (right as { path: string }).path,
+      );
+    case FirestoreTypeOrder.GEO_POINT: {
+      const lGeo = left as { latitude: number; longitude: number };
+      const rGeo = right as { latitude: number; longitude: number };
+      const latCmp = compareNumbers(lGeo.latitude, rGeo.latitude);
+      return latCmp !== 0
+        ? latCmp
+        : compareNumbers(lGeo.longitude, rGeo.longitude);
+    }
+    case FirestoreTypeOrder.ARRAY: {
+      const lArr = left as unknown[];
+      const rArr = right as unknown[];
+      const len = Math.min(lArr.length, rArr.length);
+      for (let i = 0; i < len; i++) {
+        const cmp = compareFirestoreValues(lArr[i], rArr[i]);
+        if (cmp !== 0) return cmp;
+      }
+      return lArr.length < rArr.length ? -1 : lArr.length > rArr.length ? 1 : 0;
+    }
+    case FirestoreTypeOrder.OBJECT: {
+      const lObj = left as Record<string, unknown>;
+      const rObj = right as Record<string, unknown>;
+      const lKeys = Object.keys(lObj).sort(compareUtf8Strings);
+      const rKeys = Object.keys(rObj).sort(compareUtf8Strings);
+      const len = Math.min(lKeys.length, rKeys.length);
+      for (let i = 0; i < len; i++) {
+        const lKey = lKeys[i]!;
+        const rKey = rKeys[i]!;
+        const keyCmp = compareUtf8Strings(lKey, rKey);
+        if (keyCmp !== 0) return keyCmp;
+        const valCmp = compareFirestoreValues(lObj[lKey], rObj[rKey]);
+        if (valCmp !== 0) return valCmp;
+      }
+      return lKeys.length < rKeys.length
+        ? -1
+        : lKeys.length > rKeys.length
+          ? 1
+          : 0;
+    }
+  }
+}
+
+function getDocPath(doc: QueryDocumentSnapshot): string {
+  return doc.ref?.path ?? doc.id;
+}
+
+function getFieldValue(doc: QueryDocumentSnapshot, field: string): unknown {
+  if (typeof doc.get === "function") {
+    return doc.get(field);
+  }
+  const data = doc.data() as Record<string, unknown> | undefined;
+  if (!data) return undefined;
+  if (!field.includes(".")) {
+    return data[field];
+  }
+  let cur: unknown = data;
+  for (const part of field.split(".")) {
+    if (cur === null || cur === undefined || typeof cur !== "object") {
+      return undefined;
+    }
+    cur = (cur as Record<string, unknown>)[part];
+  }
+  return cur;
+}
+
+/**
+ * Build the effective total ordering matching Firestore's Query.createImplicitOrderBy():
+ * explicit orderBy fields -> shared inequality filter fields (lexicographically) -> __name__.
+ */
+function buildEffectiveOrderBys<T>(
+  options: QueryOptions<T>,
+  sharedWhereClauses: WhereClause<T>[],
+): SortOrder[] {
+  const result: SortOrder[] = [];
+  const seen = new Set<string>();
+
+  if (options.orderBy) {
+    for (const o of options.orderBy) {
+      const field = String(o.field);
+      const direction: "asc" | "desc" = o.direction === "desc" ? "desc" : "asc";
+      if (!seen.has(field)) {
+        result.push({ field, direction });
+        seen.add(field);
+      }
+    }
+  }
+
+  const lastDirection: "asc" | "desc" =
+    result.length > 0 ? result[result.length - 1]!.direction : "asc";
+
+  const inequalityFields: string[] = [];
+  for (const [field, operator] of sharedWhereClauses) {
+    const fieldName = String(field);
+    if (
+      INEQUALITY_OPERATORS.has(operator) &&
+      fieldName !== DOCUMENT_ID_FIELD &&
+      !seen.has(fieldName)
+    ) {
+      inequalityFields.push(fieldName);
+      seen.add(fieldName);
+    }
+  }
+  inequalityFields.sort(compareFieldPaths);
+  for (const field of inequalityFields) {
+    result.push({ field, direction: lastDirection });
+  }
+
+  if (!seen.has(DOCUMENT_ID_FIELD)) {
+    result.push({ field: DOCUMENT_ID_FIELD, direction: lastDirection });
+  }
+
+  return result;
+}
+
+function compareDocs(
+  a: QueryDocumentSnapshot,
+  b: QueryDocumentSnapshot,
+  orderBys: SortOrder[],
+): number {
+  for (const order of orderBys) {
+    const cmp =
+      order.field === DOCUMENT_ID_FIELD
+        ? compareDocumentPaths(getDocPath(a), getDocPath(b))
+        : compareFirestoreValues(
+            getFieldValue(a, order.field),
+            getFieldValue(b, order.field),
+          );
+    if (cmp !== 0) {
+      return order.direction === "desc" ? -cmp : cmp;
+    }
+  }
+  return 0;
+}
 
 /**
  * Chunk array into smaller arrays
@@ -63,6 +433,22 @@ function applyBasicQueryOptions<T>(q: Query, options: QueryOptions<T>): Query {
 }
 
 /**
+ * Prepare query options for individual branch queries when merging multiple branches.
+ * Offset cannot be applied per-branch (it would drop offset docs from every branch),
+ * so we strip offset per-branch and expand per-branch limit to offset + limit.
+ */
+function buildBranchQueryOptions<T>(options: QueryOptions<T>): QueryOptions<T> {
+  if (!options.offset || options.offset <= 0) {
+    return options;
+  }
+  const { offset, limit, ...rest } = options;
+  return {
+    ...rest,
+    ...(limit && limit > 0 ? { limit: offset + limit } : {}),
+  };
+}
+
+/**
  * Check if a where clause needs splitting (in or array-contains-any with > 30 values)
  */
 function needsSplitting<T>(clause: WhereClause<T>): boolean {
@@ -106,35 +492,57 @@ function applyWhereClausesToQuery<T>(
 }
 
 /**
- * Execute multiple queries in parallel and merge results
+ * Execute multiple queries in parallel, deduplicate by document path,
+ * re-sort using Firestore's exact ordering (orderBy + implicit inequalities + __name__),
+ * and apply post-merge offset/limit.
  */
-async function executeAndMergeQueries(
+async function executeAndMergeQueries<T>(
   queries: Query[],
+  options: QueryOptions<T>,
+  sharedWhereClauses: WhereClause<T>[],
 ): Promise<QuerySnapshot> {
   const snapshots = await Promise.all(queries.map((q) => q.get()));
 
-  // Merge all documents, removing duplicates by ID
-  const docsMap = new Map();
+  // Merge all documents, removing duplicates by full document path (fallback to doc.id)
+  const docsMap = new Map<string, QueryDocumentSnapshot>();
   snapshots.forEach((snapshot) => {
     snapshot.docs.forEach((doc) => {
-      if (!docsMap.has(doc.id)) {
-        docsMap.set(doc.id, doc);
+      const key = getDocPath(doc);
+      if (!docsMap.has(key)) {
+        docsMap.set(key, doc);
       }
     });
   });
 
-  // Return first snapshot with merged docs
+  // Return first snapshot with merged, sorted and sliced docs
   const firstSnapshot = snapshots[0];
   if (!firstSnapshot) {
     throw new Error("No snapshots returned");
   }
 
-  // Create a merged snapshot-like object
+  const effectiveOrderBys = buildEffectiveOrderBys(options, sharedWhereClauses);
+  const mergedDocs = Array.from(docsMap.values()).sort((a, b) =>
+    compareDocs(a, b, effectiveOrderBys),
+  );
+
+  const start = options.offset && options.offset > 0 ? options.offset : 0;
+  const end =
+    options.limit && options.limit > 0 ? start + options.limit : undefined;
+  const finalDocs =
+    start > 0 || end !== undefined ? mergedDocs.slice(start, end) : mergedDocs;
+
+  // Create a merged snapshot-like object preserving original QueryDocumentSnapshot instances
   return {
     ...firstSnapshot,
-    docs: Array.from(docsMap.values()),
-    size: docsMap.size,
-    empty: docsMap.size === 0,
+    docs: finalDocs,
+    size: finalDocs.length,
+    empty: finalDocs.length === 0,
+    forEach: (
+      callback: (result: QueryDocumentSnapshot) => void,
+      thisArg?: unknown,
+    ) => {
+      finalDocs.forEach((doc) => callback.call(thisArg, doc));
+    },
   } as QuerySnapshot;
 }
 
@@ -165,12 +573,18 @@ export async function buildAndExecuteQuery<T>(
     const splitClauses: WhereClause<T>[][] =
       options.where.map(splitWhereClause);
     const combinations = cartesianProduct(splitClauses);
+    if (combinations.length === 1) {
+      let q = applyWhereClausesToQuery(baseQuery, combinations[0]!);
+      q = applyBasicQueryOptions(q, options);
+      return q.get();
+    }
+    const branchOptions = buildBranchQueryOptions(options);
     const queries = combinations.map((combination) => {
       let q = applyWhereClausesToQuery(baseQuery, combination);
-      q = applyBasicQueryOptions(q, options);
+      q = applyBasicQueryOptions(q, branchOptions);
       return q;
     });
-    return executeAndMergeQueries(queries);
+    return executeAndMergeQueries(queries, options, options.where);
   }
 
   // Case 2: OR query — convert orWhere/orWhereGroups into OR groups,
@@ -184,7 +598,7 @@ export async function buildAndExecuteQuery<T>(
     ...(options.orWhereGroups ?? []),
   ];
 
-  const allQueries: Query[] = [];
+  const branchClauseSets: WhereClause<T>[][] = [];
 
   for (const orGroup of rawGroups) {
     // Merge base AND conditions into each OR group
@@ -192,22 +606,28 @@ export async function buildAndExecuteQuery<T>(
     const needsSplit = fullGroup.some(needsSplitting);
 
     if (!needsSplit) {
-      let q = applyWhereClausesToQuery(baseQuery, fullGroup);
-      q = applyBasicQueryOptions(q, options);
-      allQueries.push(q);
+      branchClauseSets.push(fullGroup);
     } else {
       const splitClauses = fullGroup.map(splitWhereClause);
       const combinations = cartesianProduct(splitClauses);
-      const groupQueries = combinations.map((combination) => {
-        let q = applyWhereClausesToQuery(baseQuery, combination);
-        q = applyBasicQueryOptions(q, options);
-        return q;
-      });
-      allQueries.push(...groupQueries);
+      branchClauseSets.push(...combinations);
     }
   }
 
-  return executeAndMergeQueries(allQueries);
+  if (branchClauseSets.length === 1) {
+    let q = applyWhereClausesToQuery(baseQuery, branchClauseSets[0]!);
+    q = applyBasicQueryOptions(q, options);
+    return q.get();
+  }
+
+  const branchOptions = buildBranchQueryOptions(options);
+  const allQueries: Query[] = branchClauseSets.map((clauses) => {
+    let q = applyWhereClausesToQuery(baseQuery, clauses);
+    q = applyBasicQueryOptions(q, branchOptions);
+    return q;
+  });
+
+  return executeAndMergeQueries(allQueries, options, baseClauses);
 }
 
 /**
