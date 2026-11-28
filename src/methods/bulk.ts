@@ -158,24 +158,33 @@ export function createBulkMethods(
       const bulkWriter = db.bulkWriter();
       const failures = instrumentWriter(bulkWriter, opts);
 
-      for (const item of items) {
-        if (!item) continue;
-        const { docRef, data, merge = true } = item;
+      try {
+        for (const item of items) {
+          if (!item) continue;
+          const { docRef, data, merge = true } = item;
 
-        // Auto-set createdKey, updatedKey, and shadow history meta
-        const enrichedData = { ...data };
-        if (createdKey && enrichedData[createdKey] === undefined) {
-          enrichedData[createdKey] = now();
-        }
-        if (updatedKey) {
-          enrichedData[updatedKey] = now();
-        }
-        injectHistoryMeta(enrichedData, historyConfig);
+          // Auto-set createdKey, updatedKey, and shadow history meta
+          const enrichedData = { ...data };
+          if (createdKey && enrichedData[createdKey] === undefined) {
+            enrichedData[createdKey] = now();
+          }
+          if (updatedKey) {
+            enrichedData[updatedKey] = now();
+          }
+          injectHistoryMeta(enrichedData, historyConfig);
 
-        void bulkWriter.set(docRef, enrichedData, { merge });
+          // BulkWriter promises still reject on permanent failure even when
+          // onWriteError returns false; attach a no-op catch (via Promise.resolve
+          // so lightweight test mocks returning undefined don't throw) to avoid
+          // UnhandledPromiseRejection crashes.
+          void Promise.resolve(
+            bulkWriter.set(docRef, enrichedData, { merge }),
+          ).catch(() => {});
+        }
+      } finally {
+        await bulkWriter.close();
       }
 
-      await bulkWriter.close();
       return finalize(failures, opts);
     },
 
@@ -187,21 +196,26 @@ export function createBulkMethods(
       const bulkWriter = db.bulkWriter();
       const failures = instrumentWriter(bulkWriter, opts);
 
-      for (const item of items) {
-        if (!item) continue;
-        const { docRef, data } = item;
+      try {
+        for (const item of items) {
+          if (!item) continue;
+          const { docRef, data } = item;
 
-        // Auto-set updatedKey and shadow history meta
-        const enrichedData = { ...data };
-        if (updatedKey) {
-          enrichedData[updatedKey] = now();
+          // Auto-set updatedKey and shadow history meta
+          const enrichedData = { ...data };
+          if (updatedKey) {
+            enrichedData[updatedKey] = now();
+          }
+          injectHistoryMeta(enrichedData, historyConfig);
+
+          void Promise.resolve(bulkWriter.update(docRef, enrichedData)).catch(
+            () => {},
+          );
         }
-        injectHistoryMeta(enrichedData, historyConfig);
-
-        void bulkWriter.update(docRef, enrichedData);
+      } finally {
+        await bulkWriter.close();
       }
 
-      await bulkWriter.close();
       return finalize(failures, opts);
     },
 
@@ -213,12 +227,15 @@ export function createBulkMethods(
       const bulkWriter = db.bulkWriter();
       const failures = instrumentWriter(bulkWriter, opts);
 
-      for (const docRef of docRefs) {
-        if (!docRef) continue;
-        void bulkWriter.delete(docRef);
+      try {
+        for (const docRef of docRefs) {
+          if (!docRef) continue;
+          void Promise.resolve(bulkWriter.delete(docRef)).catch(() => {});
+        }
+      } finally {
+        await bulkWriter.close();
       }
 
-      await bulkWriter.close();
       return finalize(failures, opts);
     },
   };

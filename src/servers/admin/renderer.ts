@@ -123,6 +123,7 @@ export function renderList(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   schema?: z.ZodObject<any>,
   historyEnabled?: boolean,
+  allowBackfill?: boolean,
 ): string {
   return renderListJsx(
     repoName,
@@ -143,6 +144,7 @@ export function renderList(
     mutableFields,
     schema,
     historyEnabled,
+    allowBackfill,
   );
 }
 

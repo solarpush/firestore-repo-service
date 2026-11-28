@@ -24,15 +24,60 @@ export interface SyncQueueOptions {
   onFlushError?: (events: SyncEvent[], error: unknown) => Promise<void>;
 }
 
+export interface SyncQueueErrorEntry {
+  /** Monotonic error sequence number for this queue instance */
+  seq: number;
+  /** Error message string */
+  message: string;
+  /** Number of events in the failed batch */
+  count: number;
+  /** Epoch millis when the failure occurred */
+  timestamp: number;
+}
+
+export interface SyncQueueStats {
+  /** Total events successfully flushed to the adapter */
+  flushedEvents: number;
+  /** Total events whose flush failed */
+  failedEvents: number;
+  /** Total batches successfully flushed */
+  flushedBatches: number;
+  /** Total batches whose flush failed */
+  failedBatches: number;
+  /** Monotonic sequence counter of recorded flush errors */
+  errorSeq: number;
+  /** Recent flush error entries (capped ring buffer) */
+  recentErrors: SyncQueueErrorEntry[];
+}
+
+export interface SyncQueueFlushReport {
+  /** Events successfully flushed during this flush call */
+  flushed: number;
+  /** Events that failed during this flush call */
+  failed: number;
+  /** Error messages recorded during this flush call */
+  errors: string[];
+}
+
 /**
  * In-memory buffer that batches sync events per-repo and flushes them
  * to a target adapter.
  */
 export class SyncQueue {
+  private static readonly MAX_RECENT_ERRORS = 50;
+
   private buffer: SyncEvent[] = [];
   private flushing = false;
+  private lastFlushFailed = false;
   private flushPromise: Promise<void> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
+
+  private flushedEvents = 0;
+  private failedEvents = 0;
+  private flushedBatches = 0;
+  private failedBatches = 0;
+  private errorSeq = 0;
+  private recentErrors: SyncQueueErrorEntry[] = [];
 
   private readonly adapter: SyncAdapter;
   private readonly tableName: string;
@@ -49,7 +94,14 @@ export class SyncQueue {
 
     const interval = opts.flushIntervalMs ?? 5_000;
     if (interval > 0) {
-      this.timer = setInterval(() => void this.flush(), interval);
+      this.timer = setInterval(() => {
+        void this.flush().catch((err) => {
+          console.error(
+            `[SyncQueue] Scheduled flush failed for ${this.tableName}:`,
+            err,
+          );
+        });
+      }, interval);
       // Allow the Node process to exit even if the timer is running
       if (typeof this.timer === "object" && "unref" in this.timer) {
         this.timer.unref();
@@ -62,12 +114,52 @@ export class SyncQueue {
     return this.buffer.length;
   }
 
+  /** Snapshot cumulative flush statistics for this queue. */
+  getStats(): SyncQueueStats {
+    return {
+      flushedEvents: this.flushedEvents,
+      failedEvents: this.failedEvents,
+      flushedBatches: this.flushedBatches,
+      failedBatches: this.failedBatches,
+      errorSeq: this.errorSeq,
+      recentErrors: this.recentErrors.map((e) => ({ ...e })),
+    };
+  }
+
   /** Push one or more events into the buffer. Triggers auto-flush if batchSize reached. */
   enqueue(...events: SyncEvent[]): void {
     this.buffer.push(...events);
-    if (this.buffer.length >= this.batchSize) {
-      void this.flush();
+    if (
+      this.buffer.length >= this.batchSize &&
+      !this.flushing &&
+      !this.lastFlushFailed
+    ) {
+      void this._autoFlush().catch((err) => {
+        console.error(
+          `[SyncQueue] Auto-flush failed for ${this.tableName}:`,
+          err,
+        );
+      });
     }
+  }
+
+  /**
+   * Auto-flush full batches triggered by `enqueue()`.
+   * Only drains complete batches of `batchSize` so events trickling in during
+   * an async flush are not sent as tiny 1-2 row micro-batches.
+   */
+  private async _autoFlush(): Promise<void> {
+    while (this.flushPromise) {
+      await this.flushPromise;
+    }
+    if (this.buffer.length < this.batchSize || this.lastFlushFailed) return;
+
+    this.flushing = true;
+    this.flushPromise = this._drain(true).finally(() => {
+      this.flushing = false;
+      this.flushPromise = null;
+    });
+    await this.flushPromise;
   }
 
   /**
@@ -81,7 +173,7 @@ export class SyncQueue {
     if (this.buffer.length === 0) return;
 
     this.flushing = true;
-    this.flushPromise = this._drain().finally(() => {
+    this.flushPromise = this._drain(false).finally(() => {
       this.flushing = false;
       this.flushPromise = null;
     });
@@ -89,12 +181,39 @@ export class SyncQueue {
   }
 
   /**
-   * Drain the buffer to empty.
+   * Flush all buffered events and return the delta of flushed/failed counts
+   * and error messages recorded while draining.
    */
-  private async _drain(): Promise<void> {
-    while (this.buffer.length > 0) {
-      const progressed = await this._doFlush();
-      if (!progressed) break;
+  async flushWithReport(): Promise<SyncQueueFlushReport> {
+    const before = this.getStats();
+    await this.flush();
+    const after = this.getStats();
+    return {
+      flushed: after.flushedEvents - before.flushedEvents,
+      failed: after.failedEvents - before.failedEvents,
+      errors: after.recentErrors
+        .filter((e) => e.seq > before.errorSeq)
+        .map((e) => e.message),
+    };
+  }
+
+  /**
+   * Drain the buffer. When `fullBatchesOnly` is true, stops once fewer than
+   * `batchSize` events remain so partial batches wait for explicit `flush()`
+   * or the periodic timer.
+   */
+  private async _drain(fullBatchesOnly: boolean): Promise<void> {
+    try {
+      while (
+        fullBatchesOnly
+          ? this.buffer.length >= this.batchSize
+          : this.buffer.length > 0
+      ) {
+        const progressed = await this._doFlush();
+        if (!progressed) break;
+      }
+    } finally {
+      this.flushing = false;
     }
   }
 
@@ -104,6 +223,7 @@ export class SyncQueue {
   private async _doFlush(): Promise<boolean> {
     // Drain the buffer atomically
     const batch = this.buffer.splice(0, this.batchSize);
+    if (batch.length === 0) return false;
 
     try {
       const upsertsById = new Map<string, Record<string, unknown>>();
@@ -152,12 +272,31 @@ export class SyncQueue {
           );
         }
       }
+
+      this.flushedEvents += batch.length;
+      this.flushedBatches++;
+      this.lastFlushFailed = false;
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.failedEvents += batch.length;
+      this.failedBatches++;
+      this.errorSeq++;
+      this.recentErrors.push({
+        seq: this.errorSeq,
+        message: msg,
+        count: batch.length,
+        timestamp: Date.now(),
+      });
+      if (this.recentErrors.length > SyncQueue.MAX_RECENT_ERRORS) {
+        this.recentErrors.shift();
+      }
+
       if (this.onFlushError) {
         await this.onFlushError(batch, err);
       } else {
         // Re-insert at the front so we retry next flush
         this.buffer.unshift(...batch);
+        this.lastFlushFailed = true;
         console.error(`[SyncQueue] Flush failed for ${this.tableName}:`, err);
         return false;
       }

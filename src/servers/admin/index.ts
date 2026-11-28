@@ -163,6 +163,12 @@ export interface AdminRepoConfig<
    */
   allowDelete?: boolean;
   /**
+   * Whether to allow bulk system-key backfill for this repository (shows the
+   * Backfill action in the list view and enables `POST /:repoName/_bulk/backfill`).
+   * Default: true — set to `false` to disable backfill in production.
+   */
+  allowBackfill?: boolean;
+  /**
    * Relational action columns appended to the list table.
    * Each entry adds a dedicated button that navigates to the linked repository.
    *
@@ -519,6 +525,7 @@ export function createAdminServer<
       mutableFields,
       createFields,
       allowDelete: cfg.allowDelete ?? false,
+      allowBackfill: cfg.allowBackfill ?? true,
       // Read history enablement from the static `_historyConfig` (no db
       // resolution) rather than the dynamic `repo.history` methods namespace.
       historyEnabled: !!(cfg.repo as any)._historyConfig?.enabled,
@@ -571,18 +578,34 @@ export function createAdminServer<
   if (parseBody) {
     router.use(async (req, _res, next) => {
       const r = req as unknown as HttpRequest;
-      const contentType = String(r.headers?.["content-type"] ?? "");
+      let contentType = "";
+      if (r.headers) {
+        for (const [k, v] of Object.entries(r.headers)) {
+          if (k.toLowerCase() === "content-type") {
+            contentType = (Array.isArray(v) ? v.join(",") : String(v ?? "")).toLowerCase();
+            break;
+          }
+        }
+      }
       if (contentType.includes("application/x-www-form-urlencoded")) {
-        const raw = await readRawBody(r);
-        (req as any).body = parseUrlEncoded(raw);
-      } else if (
-        contentType.includes("application/json") &&
-        typeof r.body === "string"
-      ) {
-        try {
-          (req as any).body = JSON.parse(r.body as string);
-        } catch {
-          /* keep as string */
+        const raw =
+          (await readRawBody(r)) || (typeof r.body === "string" ? r.body : "");
+        if (raw !== "" || !r.body || typeof r.body !== "object") {
+          (req as any).body = parseUrlEncoded(raw);
+        }
+      } else if (contentType.includes("application/json")) {
+        const rawJson =
+          typeof r.body === "string"
+            ? r.body
+            : r.body === undefined
+              ? await readRawBody(r)
+              : "";
+        if (rawJson) {
+          try {
+            (req as any).body = JSON.parse(rawJson);
+          } catch {
+            /* keep as string */
+          }
         }
       }
       await next();

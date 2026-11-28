@@ -108,6 +108,7 @@ export function renderListJsx(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   schema?: z.ZodObject<any>,
   historyEnabled = false,
+  allowBackfill = true,
 ): string {
   const listUrl = `${basePath}/${repoName}`;
   const createUrl = `${listUrl}/create`;
@@ -258,15 +259,64 @@ export function renderListJsx(
           </div>
         </div>
         <div class="flex gap-2">
-          <form
-            method="post"
-            action={`${listUrl}/_bulk/backfill`}
-            onsubmit="return confirm('Backfill entire repository? This will scan all documents and fill missing system keys.')"
-          >
-            <button type="submit" class="btn btn-outline btn-sm">
-              Backfill
-            </button>
-          </form>
+          {allowBackfill && (
+            <div class="dropdown dropdown-end" data-frs-backfill-menu>
+              <button
+                type="button"
+                tabIndex={0}
+                class="btn btn-outline btn-sm gap-1"
+              >
+                Backfill
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  viewBox="0 0 20 20"
+                  fill="currentColor"
+                  class="size-4 opacity-70"
+                >
+                  <path
+                    fill-rule="evenodd"
+                    d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z"
+                    clip-rule="evenodd"
+                  />
+                </svg>
+              </button>
+              <ul
+                tabIndex={0}
+                class="dropdown-content menu menu-sm bg-base-100 text-base-content rounded-box z-50 mt-1 w-52 p-1 shadow-lg border border-base-300"
+              >
+                <li>
+                  <form
+                    method="post"
+                    action={`${listUrl}/_bulk/backfill?dryRun=true`}
+                    class="p-0 block"
+                  >
+                    <input type="hidden" name="dryRun" value="1" />
+                    <button
+                      type="submit"
+                      class="w-full text-left px-3 py-1.5 rounded"
+                    >
+                      Dry-run backfill
+                    </button>
+                  </form>
+                </li>
+                <li>
+                  <form
+                    method="post"
+                    action={`${listUrl}/_bulk/backfill`}
+                    onsubmit="return confirm('Backfill entire repository? This will scan all documents and fill missing system keys.')"
+                    class="p-0 block"
+                  >
+                    <button
+                      type="submit"
+                      class="w-full text-left px-3 py-1.5 rounded text-warning"
+                    >
+                      Run backfill
+                    </button>
+                  </form>
+                </li>
+              </ul>
+            </div>
+          )}
           <a href={createUrl} class="btn btn-primary btn-sm">
             + New
           </a>

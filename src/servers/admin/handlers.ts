@@ -81,6 +81,8 @@ export interface AdminRepoEntry {
   createFields?: string[];
   /** Whether delete is allowed (default: false) */
   allowDelete?: boolean;
+  /** Whether bulk backfill is allowed (default: true) */
+  allowBackfill?: boolean;
   /**
    * Fields that link to another repository.
    * Populated automatically from the repo's relationalKeys.
@@ -823,6 +825,9 @@ export function createAdminHandlers(
   basePath: string,
   region?: string,
 ) {
+  /** In-process lock tracking repos with an active backfill scan. */
+  const activeBackfills = new Set<string>();
+
   // ── Dashboard ─────────────────────────────────────────────────────────────
   const handleDashboard = (
     req: AnyReq & { params: RouteParams },
@@ -983,11 +988,55 @@ export function createAdminHandlers(
       flashObj = { type: "success", message: "Document updated successfully." };
     else if (flashQ === "deleted")
       flashObj = { type: "success", message: "Document deleted successfully." };
-    else if (flashQ === "backfilled")
+    else if (flashQ === "backfilled") {
+      const scanned = parseNonNegInt(query["scanned"]);
+      const written = parseNonNegInt(query["written"]);
+      const skipped = parseNonNegInt(query["skipped"]);
       flashObj = {
         type: "success",
-        message: "Repository backfilled successfully.",
+        message:
+          scanned !== undefined &&
+          written !== undefined &&
+          skipped !== undefined
+            ? `Backfill complete: scanned ${scanned}, updated ${written}, skipped ${skipped}.`
+            : "Repository backfilled successfully.",
       };
+    } else if (flashQ === "backfill_dryrun") {
+      const scanned = parseNonNegInt(query["scanned"]);
+      const written = parseNonNegInt(query["written"]);
+      const skipped = parseNonNegInt(query["skipped"]);
+      flashObj = {
+        type: "success",
+        message:
+          scanned !== undefined &&
+          written !== undefined &&
+          skipped !== undefined
+            ? `Dry run complete: scanned ${scanned}, would update ${written}, skipped ${skipped}.`
+            : "Dry run complete.",
+      };
+    } else if (flashQ === "backfill_partial") {
+      const scanned = parseNonNegInt(query["scanned"]);
+      const written = parseNonNegInt(query["written"]);
+      const skipped = parseNonNegInt(query["skipped"]);
+      const failed = parseNonNegInt(query["failed"]);
+      const hasCounts =
+        scanned !== undefined &&
+        written !== undefined &&
+        skipped !== undefined &&
+        failed !== undefined;
+      flashObj = {
+        type: written !== undefined && written > 0 ? "warning" : "error",
+        message: hasCounts
+          ? `Backfill finished with ${failed} failure${failed === 1 ? "" : "s"} (scanned ${scanned}, updated ${written}, skipped ${skipped}). Check server logs for details.`
+          : "Backfill finished with failures. Check server logs for details.",
+      };
+    } else if (flashQ === "backfill_busy") {
+      flashObj = {
+        type: "warning",
+        message:
+          "A backfill is already running for this repository. Please wait for it to finish.",
+      };
+    }
 
     sendHtml(
       res,
@@ -1015,6 +1064,7 @@ export function createAdminHandlers(
         entry.mutableFields,
         entry.schema,
         entry.historyEnabled,
+        entry.allowBackfill !== false,
       ),
     );
   };
@@ -1431,28 +1481,115 @@ export function createAdminHandlers(
     req: AnyReq & { params: RouteParams },
     res: AnyRes,
   ): Promise<void> => {
+    const jsonReq = wantsJson(req);
     const repoName = req.params["repoName"];
     if (!repoName) {
-      sendHtml(res, "Bad request", 400);
+      if (jsonReq) sendJson(res, { error: "Bad request" }, 400);
+      else sendHtml(res, "Bad request", 400);
       return;
     }
     const entry = registry[repoName];
     if (!entry) {
-      sendHtml(res, "Repository not found", 404);
+      if (jsonReq) sendJson(res, { error: "Repository not found" }, 404);
+      else sendHtml(res, "Repository not found", 404);
+      return;
+    }
+    if (entry.allowBackfill === false) {
+      const msg = "Backfill is not allowed for this repository";
+      if (jsonReq) sendJson(res, { error: msg }, 403);
+      else sendHtml(res, msg, 403);
       return;
     }
     const lb = getLinkBase(req, basePath, region);
+    if (activeBackfills.has(repoName)) {
+      if (jsonReq) {
+        sendJson(
+          res,
+          { error: `Backfill is already running for "${repoName}"` },
+          409,
+        );
+      } else {
+        redirect(res, `${lb}/${entry.name}?flash=backfill_busy`);
+      }
+      return;
+    }
+
+    const dryRun = parseDryRun(req);
+    activeBackfills.add(repoName);
     try {
-      await entry.repo.system.backfillKeys();
-      // Since it's a form submit, we just redirect back to the list
-      redirect(res, `${lb}/${entry.name}?flash=backfilled`);
+      const result = await entry.repo.system.backfillKeys({ dryRun });
+      const scanned = result?.scanned ?? 0;
+      const written = result?.written ?? 0;
+      const skipped = result?.skipped ?? 0;
+      const failures = Array.isArray(result?.failures) ? result.failures : [];
+
+      if (failures.length > 0) {
+        console.error(
+          `[admin] Backfill for "${repoName}" finished with ${failures.length} failure(s)` +
+            ` (scanned=${scanned}, written=${written}, skipped=${skipped}):`,
+          failures.map((f) => ({
+            path: f.path,
+            error: errorMessage(f.error),
+          })),
+        );
+      }
+
+      if (jsonReq) {
+        const status =
+          failures.length === 0 ? 200 : written > 0 ? 207 : 500;
+        sendJson(
+          res,
+          {
+            dryRun,
+            scanned,
+            written,
+            skipped,
+            failures: failures.map((f) => ({
+              path: f.path,
+              error: errorMessage(f.error),
+            })),
+          },
+          status,
+        );
+        return;
+      }
+
+      const stats = new URLSearchParams({
+        scanned: String(scanned),
+        written: String(written),
+        skipped: String(skipped),
+      });
+      if (failures.length > 0) {
+        stats.set("failed", String(failures.length));
+        redirect(
+          res,
+          `${lb}/${entry.name}?flash=backfill_partial&${stats.toString()}`,
+        );
+      } else if (dryRun) {
+        redirect(
+          res,
+          `${lb}/${entry.name}?flash=backfill_dryrun&${stats.toString()}`,
+        );
+      } else {
+        redirect(
+          res,
+          `${lb}/${entry.name}?flash=backfilled&${stats.toString()}`,
+        );
+      }
     } catch (err) {
-      // Very basic error handling
-      sendHtml(
-        res,
-        `<div class="p-6 text-error">Backfill failed: ${(err as Error).message}</div>`,
-        500,
-      );
+      const msg = errorMessage(err);
+      console.error(`[admin] Backfill failed for "${repoName}":`, err);
+      if (jsonReq) {
+        sendJson(res, { error: msg }, 500);
+      } else {
+        sendHtml(
+          res,
+          `<div class="p-6 text-error">Backfill failed: ${escapeHtml(msg)}</div>`,
+          500,
+        );
+      }
+    } finally {
+      activeBackfills.delete(repoName);
     }
   };
 
@@ -1871,6 +2008,99 @@ function sendJson(res: AnyRes, payload: unknown, status = 200): void {
     .status(status)
     .set("Content-Type", "application/json; charset=utf-8")
     .send(JSON.stringify(payload));
+}
+
+function escapeHtml(s: unknown): string {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (
+    err &&
+    typeof err === "object" &&
+    typeof (err as { message?: unknown }).message === "string"
+  ) {
+    return (err as { message: string }).message;
+  }
+  return String(err);
+}
+
+function wantsJson(req: AnyReq): boolean {
+  const headers = req.headers ?? {};
+  let accept = "";
+  let contentType = "";
+  for (const [k, v] of Object.entries(headers)) {
+    const lk = k.toLowerCase();
+    const str = Array.isArray(v) ? v.join(",") : String(v ?? "");
+    if (lk === "accept") accept = str.toLowerCase();
+    else if (lk === "content-type") contentType = str.toLowerCase();
+  }
+  return (
+    accept.includes("application/json") ||
+    contentType.includes("application/json")
+  );
+}
+
+function isTruthyFlag(val: unknown): boolean {
+  if (val === true || val === 1) return true;
+  if (typeof val === "string") {
+    const normalized = val.trim().toLowerCase();
+    return normalized === "true" || normalized === "1";
+  }
+  if (Array.isArray(val) && val.length > 0) {
+    return isTruthyFlag(val[val.length - 1]);
+  }
+  return false;
+}
+
+function parseDryRun(req: AnyReq): boolean {
+  const query = (req.query ?? {}) as Record<string, unknown>;
+  if (query["dryRun"] !== undefined) {
+    return isTruthyFlag(query["dryRun"]);
+  }
+  if (typeof req.url === "string") {
+    const qIdx = req.url.indexOf("?");
+    if (qIdx !== -1) {
+      const sp = new URLSearchParams(req.url.slice(qIdx + 1));
+      const qVal = sp.get("dryRun");
+      if (qVal !== null) return isTruthyFlag(qVal);
+    }
+  }
+  const body = req.body;
+  if (body && typeof body === "object" && !Array.isArray(body)) {
+    const bVal = (body as Record<string, unknown>)["dryRun"];
+    if (bVal !== undefined) return isTruthyFlag(bVal);
+  } else if (typeof body === "string" && body.trim() !== "") {
+    const trimmed = body.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const bVal = (parsed as Record<string, unknown>)["dryRun"];
+          if (bVal !== undefined) return isTruthyFlag(bVal);
+        }
+      } catch {
+        /* ignore invalid JSON */
+      }
+    } else {
+      const sp = new URLSearchParams(trimmed);
+      const bVal = sp.get("dryRun");
+      if (bVal !== null) return isTruthyFlag(bVal);
+    }
+  }
+  return false;
+}
+
+function parseNonNegInt(val: string | undefined): number | undefined {
+  if (val === undefined || val === "") return undefined;
+  const n = Number(val);
+  return Number.isInteger(n) && n >= 0 ? n : undefined;
 }
 
 /** Coerce a string filter value to the most likely runtime type for a Firestore where clause. */

@@ -51,10 +51,41 @@ export interface SystemBackfillOptions {
   onSuccess?: (path: string) => void;
   /** Max attempts per document for retryable errors. Default `5`. */
   maxAttempts?: number;
+  /**
+   * Flush BulkWriter after this many queued writes to keep memory bounded on
+   * large collections. Default `500`.
+   */
+  flushThreshold?: number;
 }
 
 /** gRPC status codes that are safe to retry (matches BulkWriter defaults). */
 const RETRYABLE_CODES = new Set([4, 8, 10, 13, 14]);
+/** gRPC NOT_FOUND status code (document deleted between read and write). */
+const NOT_FOUND_CODE = 5;
+/** Max attempts for transient page read failures. */
+const READ_MAX_ATTEMPTS = 3;
+/** Base delay (ms) for exponential backoff on transient page read failures. */
+const READ_RETRY_BASE_DELAY_MS = 100;
+/** Default queued write threshold before flushing BulkWriter for backpressure. */
+const DEFAULT_FLUSH_THRESHOLD = 500;
+
+async function getPageWithRetry(pageQuery: Query) {
+  let attempt = 0;
+  for (;;) {
+    attempt++;
+    try {
+      return await pageQuery.get();
+    } catch (err: any) {
+      const code = err?.code;
+      const retryable = typeof code === "number" && RETRYABLE_CODES.has(code);
+      if (!retryable || attempt >= READ_MAX_ATTEMPTS) {
+        throw err;
+      }
+      const delayMs = READ_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
 
 export interface SystemMethods {
   backfillKeys: (
@@ -110,86 +141,134 @@ export function createSystemMethods(
       pageSize = 300,
       dryRun = false,
       maxAttempts = 5,
+      flushThreshold = DEFAULT_FLUSH_THRESHOLD,
       onError,
       onSuccess,
     } = options;
+
+    const effectiveFlushThreshold = Math.max(1, flushThreshold);
+    const selectFields = Array.from(
+      new Set(
+        [documentKey, pathKey, createdKey, updatedKey].filter(
+          (k): k is string => typeof k === "string" && k.length > 0,
+        ),
+      ),
+    );
 
     const failures: SystemBackfillFailure[] = [];
     let scanned = 0;
     let written = 0;
     let skipped = 0;
+    let queuedSinceFlush = 0;
 
     const bulkWriter = dryRun ? null : db.bulkWriter();
-    if (bulkWriter) {
-      bulkWriter.onWriteError((err: any) => {
-        const code = err?.code as number | undefined;
-        if (
-          err.failedAttempts < maxAttempts &&
-          code !== undefined &&
-          RETRYABLE_CODES.has(code)
-        ) {
-          return true;
-        }
-        const failure: SystemBackfillFailure = {
-          path: err?.documentRef?.path ?? "(unknown)",
-          error: err as Error,
-        };
-        failures.push(failure);
-        onError?.(failure);
-        return false;
-      });
-      if (onSuccess) {
-        bulkWriter.onWriteResult((ref) => onSuccess(ref.path));
-      }
-    }
-
-    // Stream the collection ordered by document id so pagination works for
-    // both plain collections and collectionGroup queries.
-    let cursor: QueryDocumentSnapshot | undefined;
-    for (;;) {
-      let pageQuery: Query = (collectionRef as Query).orderBy(
-        FieldPath.documentId(),
-      );
-      if (cursor) pageQuery = pageQuery.startAfter(cursor);
-      pageQuery = pageQuery.limit(pageSize);
-
-      const snapshot = await pageQuery.get();
-      if (snapshot.empty) break;
-
-      for (const doc of snapshot.docs) {
-        scanned++;
-        const data = doc.data();
-        const patch: Record<string, unknown> = {};
-
-        if (documentKey && data[documentKey] == null) {
-          patch[documentKey] = doc.id;
-        }
-        if (pathKey && (overwritePath || data[pathKey] == null)) {
-          if (data[pathKey] !== doc.ref.path) patch[pathKey] = doc.ref.path;
-        }
-        if (createdKey && (overwriteCreated || data[createdKey] == null)) {
-          patch[createdKey] = now();
-        }
-        if (touchUpdated && updatedKey && data[updatedKey] == null) {
-          patch[updatedKey] = now();
-        }
-
-        if (Object.keys(patch).length === 0) {
-          skipped++;
-          continue;
-        }
-
-        written++;
-        if (bulkWriter) {
-          void bulkWriter.set(doc.ref, patch, { merge: true });
-        }
+    try {
+      if (bulkWriter) {
+        bulkWriter.onWriteError((err: any) => {
+          const code = err?.code as number | undefined;
+          if (code === NOT_FOUND_CODE) {
+            // Document was deleted between page read and BulkWriter execution;
+            // count as skipped rather than failing or resurrecting it.
+            skipped++;
+            return false;
+          }
+          if (
+            err.failedAttempts < maxAttempts &&
+            code !== undefined &&
+            RETRYABLE_CODES.has(code)
+          ) {
+            return true;
+          }
+          const failure: SystemBackfillFailure = {
+            path: err?.documentRef?.path ?? "(unknown)",
+            error: err as Error,
+          };
+          failures.push(failure);
+          onError?.(failure);
+          return false;
+        });
+        bulkWriter.onWriteResult((ref) => {
+          written++;
+          onSuccess?.(ref.path);
+        });
       }
 
-      if (snapshot.size < pageSize) break;
-      cursor = snapshot.docs[snapshot.docs.length - 1];
-    }
+      // Stream the collection ordered by document id so pagination works for
+      // both plain collections and collectionGroup queries.
+      let cursor: QueryDocumentSnapshot | undefined;
+      for (;;) {
+        let pageQuery: Query = (collectionRef as Query).orderBy(
+          FieldPath.documentId(),
+        );
+        if (selectFields.length > 0 && typeof pageQuery.select === "function") {
+          pageQuery = pageQuery.select(...selectFields);
+        }
+        if (cursor) pageQuery = pageQuery.startAfter(cursor);
+        pageQuery = pageQuery.limit(pageSize);
 
-    if (bulkWriter) await bulkWriter.close();
+        const snapshot = await getPageWithRetry(pageQuery);
+        if (snapshot.empty) break;
+
+        for (const doc of snapshot.docs) {
+          scanned++;
+          const data = doc.data();
+          const patch: Record<string, unknown> = {};
+
+          if (
+            documentKey &&
+            (data[documentKey] == null || data[documentKey] === "")
+          ) {
+            patch[documentKey] = doc.id;
+          }
+          if (
+            pathKey &&
+            (overwritePath || data[pathKey] == null || data[pathKey] === "")
+          ) {
+            if (data[pathKey] !== doc.ref.path) patch[pathKey] = doc.ref.path;
+          }
+          if (createdKey && (overwriteCreated || data[createdKey] == null)) {
+            patch[createdKey] = doc.createTime?.toDate?.() ?? now();
+          }
+          if (touchUpdated && updatedKey && data[updatedKey] == null) {
+            patch[updatedKey] =
+              doc.updateTime?.toDate?.() ??
+              doc.createTime?.toDate?.() ??
+              now();
+          }
+
+          if (Object.keys(patch).length === 0) {
+            skipped++;
+            continue;
+          }
+
+          if (bulkWriter) {
+            // Use update() rather than set(..., { merge: true }) so documents
+            // deleted between read and write are not resurrected as ghost docs.
+            // Guard the returned promise so permanent failures (which still
+            // reject even when onWriteError returns false) never trigger an
+            // UnhandledPromiseRejection.
+            void Promise.resolve(bulkWriter.update(doc.ref, patch)).catch(
+              () => {},
+            );
+            queuedSinceFlush++;
+            if (
+              queuedSinceFlush >= effectiveFlushThreshold &&
+              typeof bulkWriter.flush === "function"
+            ) {
+              await bulkWriter.flush();
+              queuedSinceFlush = 0;
+            }
+          } else {
+            written++;
+          }
+        }
+
+        if (snapshot.size < pageSize) break;
+        cursor = snapshot.docs[snapshot.docs.length - 1];
+      }
+    } finally {
+      if (bulkWriter) await bulkWriter.close();
+    }
 
     return { scanned, written, skipped, failures };
   };

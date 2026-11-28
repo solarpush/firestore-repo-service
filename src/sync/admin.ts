@@ -20,6 +20,7 @@
  * ```
  */
 
+import { FieldPath } from "firebase-admin/firestore";
 import { z } from "zod";
 import type { AnyReq, AnyRes, RouteParams } from "../servers/admin/router";
 import { MiniRouter } from "../servers/admin/router";
@@ -57,14 +58,25 @@ interface RepoInfo {
 }
 
 // ---------------------------------------------------------------------------
-// HTML helpers
+// HTML & request helpers
 // ---------------------------------------------------------------------------
 
+function escapeHtml(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 function page(title: string, linkBase: string, body: string): string {
+  const safeTitle = escapeHtml(title);
+  const safeLinkBase = escapeHtml(linkBase);
   return `<!DOCTYPE html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${title} — Sync Admin</title>
+<title>${safeTitle} — Sync Admin</title>
 <style>
   *{box-sizing:border-box;margin:0;padding:0}
   body{font-family:system-ui,-apple-system,sans-serif;background:#f5f5f5;color:#1a1a1a;padding:2rem}
@@ -88,8 +100,8 @@ function page(title: string, linkBase: string, body: string): string {
   .muted{color:#656d76;font-size:.85rem}
 </style>
 </head><body>
-<nav><a href="${linkBase}/">← Dashboard</a></nav>
-<h1>${title}</h1>
+<nav><a href="${safeLinkBase}/">← Dashboard</a></nav>
+<h1>${safeTitle}</h1>
 ${body}
 </body></html>`;
 }
@@ -108,6 +120,149 @@ function sendJson(res: AnyRes, data: unknown, status = 200): void {
 function isJsonRequest(req: AnyReq): boolean {
   const accept = (req.headers?.["accept"] ?? "") as string;
   return accept.includes("application/json");
+}
+
+function isTruthyFlag(value: unknown): boolean {
+  if (value === true || value === 1) return true;
+  if (Array.isArray(value)) return value.some(isTruthyFlag);
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    return (
+      normalized === "true" ||
+      normalized === "1" ||
+      normalized === "yes" ||
+      normalized === "on"
+    );
+  }
+  return false;
+}
+
+function parseDryRun(req: AnyReq): boolean {
+  if (req.query && isTruthyFlag(req.query["dryRun"])) {
+    return true;
+  }
+
+  const rawUrl = req.url ?? req.originalUrl ?? "";
+  const qIdx = rawUrl.indexOf("?");
+  if (qIdx !== -1) {
+    const params = new URLSearchParams(rawUrl.slice(qIdx + 1));
+    if (isTruthyFlag(params.get("dryRun"))) {
+      return true;
+    }
+  }
+
+  const body = req.body;
+  if (body && typeof body === "object") {
+    if (isTruthyFlag((body as Record<string, unknown>)["dryRun"])) {
+      return true;
+    }
+  } else if (typeof body === "string" && body.trim().length > 0) {
+    const trimmed = body.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          isTruthyFlag((parsed as Record<string, unknown>)["dryRun"])
+        ) {
+          return true;
+        }
+      } catch {
+        // Ignore malformed JSON bodies
+      }
+    } else {
+      const params = new URLSearchParams(trimmed);
+      if (isTruthyFlag(params.get("dryRun"))) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Firestore read retry & queue helpers
+// ---------------------------------------------------------------------------
+
+/** gRPC status codes eligible for retry on Firestore page reads. */
+const TRANSIENT_FIRESTORE_CODES = new Set<number | string>([
+  4, // DEADLINE_EXCEEDED
+  8, // RESOURCE_EXHAUSTED
+  10, // ABORTED
+  13, // INTERNAL
+  14, // UNAVAILABLE
+  "4",
+  "8",
+  "10",
+  "13",
+  "14",
+  "DEADLINE_EXCEEDED",
+  "RESOURCE_EXHAUSTED",
+  "ABORTED",
+  "INTERNAL",
+  "UNAVAILABLE",
+]);
+
+function isTransientFirestoreError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = (err as { code?: unknown }).code;
+  return (
+    (typeof code === "number" || typeof code === "string") &&
+    TRANSIENT_FIRESTORE_CODES.has(code)
+  );
+}
+
+async function getPageWithRetry<T>(
+  getFn: () => Promise<T>,
+  maxAttempts = 3,
+  baseDelayMs = 100,
+): Promise<T> {
+  let attempt = 0;
+  // eslint-disable-next-line no-constant-condition
+  while (true) {
+    attempt++;
+    try {
+      return await getFn();
+    } catch (err) {
+      if (attempt >= maxAttempts || !isTransientFirestoreError(err)) {
+        throw err;
+      }
+      const delayMs = baseDelayMs * 2 ** (attempt - 1);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
+function getActiveQueuesForRepo(
+  info: RepoInfo,
+  queues: Map<string, SyncQueue>,
+): Array<{ adapterName: string; queue: SyncQueue }> {
+  const seen = new Set<SyncQueue>();
+  const result: Array<{ adapterName: string; queue: SyncQueue }> = [];
+
+  for (const adapter of info.adapters) {
+    const exactKey = `${info.name}:${adapter.name}`;
+    const q = queues.get(exactKey);
+    if (q && !seen.has(q)) {
+      seen.add(q);
+      result.push({ adapterName: adapter.name ?? "default", queue: q });
+    }
+  }
+
+  if (result.length === 0) {
+    const fallback = queues.get(info.name);
+    if (fallback && !seen.has(fallback)) {
+      seen.add(fallback);
+      result.push({
+        adapterName: info.adapters[0]?.name ?? "default",
+        queue: fallback,
+      });
+    }
+  }
+
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -189,6 +344,7 @@ export function createadminsyncServer(
   }
 
   const router = new MiniRouter();
+  const activeForceSyncs = new Set<string>();
 
   // -- Auth middleware -----------------------------------------------------
   if (config.auth) {
@@ -227,22 +383,25 @@ export function createadminsyncServer(
   // -- Dashboard ----------------------------------------------------------
   router.get(`${basePath}/`, (req, res) => {
     const lb = getLinkBase(req, basePath, region);
+    const safeLb = escapeHtml(lb);
     const rows = repoInfos
       .map((r) => {
+        const safeName = escapeHtml(r.name);
+        const encodedName = encodeURIComponent(r.name);
         const links: string[] = [];
         if (features.healthCheck)
-          links.push(`<a class="btn" href="${lb}/${r.name}/health">Health</a>`);
+          links.push(`<a class="btn" href="${safeLb}/${encodedName}/health">Health</a>`);
         if (features.manualSync)
           links.push(
-            `<a class="btn btn-primary" href="${lb}/${r.name}/force-sync">Force Sync</a>`,
+            `<a class="btn btn-primary" href="${safeLb}/${encodedName}/force-sync">Force Sync</a>`,
           );
         const adapterBadges = r.adapters
-          .map((a) => `<span class="badge badge-ok">${a.name}</span>`)
+          .map((a) => `<span class="badge badge-ok">${escapeHtml(a.name)}</span>`)
           .join(" ");
 
         return `<tr>
-          <td><strong>${r.name}</strong></td>
-          <td>${r.tableName}</td>
+          <td><strong>${safeName}</strong></td>
+          <td>${escapeHtml(r.tableName)}</td>
           <td>${adapterBadges || '<span class="badge badge-warn">none</span>'}</td>
           <td>${r.isGroup ? '<span class="badge badge-warn">group</span>' : '<span class="badge badge-ok">collection</span>'}</td>
           <td>${r.schema ? "✓" : "✗"}</td>
@@ -252,7 +411,7 @@ export function createadminsyncServer(
       .join("\n");
 
     const configCheckLink = features.configCheck
-      ? `<p style="margin-top:.5rem"><a class="btn" href="${lb}/config-check">⚙ Config Check</a></p>`
+      ? `<p style="margin-top:.5rem"><a class="btn" href="${safeLb}/config-check">⚙ Config Check</a></p>`
       : "";
 
     const html = page(
@@ -281,7 +440,7 @@ export function createadminsyncServer(
       if (!info) {
         sendHtml(
           res,
-          page("Not Found", lb, `<p>Unknown repo: ${req.params.repoName}</p>`),
+          page("Not Found", lb, `<p>Unknown repo: ${escapeHtml(req.params.repoName)}</p>`),
           404,
         );
         return;
@@ -363,13 +522,13 @@ export function createadminsyncServer(
               const status = actualSet.has(c.name)
                 ? '<span class="badge badge-ok">OK</span>'
                 : '<span class="badge badge-err">MISSING</span>';
-              return `<tr><td>${c.name}</td><td>${c.type}</td><td>${c.nullable ? "Yes" : "No"}</td><td>${c.isPrimaryKey ? "✓" : ""}</td><td>${status}</td></tr>`;
+              return `<tr><td>${escapeHtml(c.name)}</td><td>${escapeHtml(c.type)}</td><td>${c.nullable ? "Yes" : "No"}</td><td>${c.isPrimaryKey ? "✓" : ""}</td><td>${status}</td></tr>`;
             })
             .join("\n");
           const extraRows = extraCols
             .map(
               (c: string) =>
-                `<tr><td>${c}</td><td colspan="3" class="muted">not in schema</td><td><span class="badge badge-warn">EXTRA</span></td></tr>`,
+                `<tr><td>${escapeHtml(c)}</td><td colspan="3" class="muted">not in schema</td><td><span class="badge badge-warn">EXTRA</span></td></tr>`,
             )
             .join("\n");
 
@@ -381,16 +540,16 @@ export function createadminsyncServer(
         } else if (details?.numberOfDocuments !== undefined) {
           extraContent = `<h2>Index Stats</h2>
             <table>
-              <tr><th>Documents Count</th><td>${details.numberOfDocuments}</td></tr>
+              <tr><th>Documents Count</th><td>${escapeHtml(details.numberOfDocuments)}</td></tr>
               <tr><th>Indexing in Progress</th><td>${details.isIndexing ? '<span class="badge badge-warn">Yes</span>' : '<span class="badge badge-ok">No</span>'}</td></tr>
-              <tr><th>Primary Key</th><td><code>${details.primaryKey ?? "default"}</code></td></tr>
+              <tr><th>Primary Key</th><td><code>${escapeHtml(details.primaryKey ?? "default")}</code></td></tr>
             </table>`;
         }
 
         return `<div class="card" style="margin-top:1rem">
-          <h2>Adapter: <code>${adapterName}</code> ${statusBadge}</h2>
-          <p>Target: <code>${health.targetName}</code> ${!health.targetExists ? '<span class="badge badge-err">NOT FOUND</span>' : ""}</p>
-          ${health.error ? `<p class="badge badge-err" style="margin-top:.5rem">Error: ${health.error}</p>` : ""}
+          <h2>Adapter: <code>${escapeHtml(adapterName)}</code> ${statusBadge}</h2>
+          <p>Target: <code>${escapeHtml(health.targetName)}</code> ${!health.targetExists ? '<span class="badge badge-err">NOT FOUND</span>' : ""}</p>
+          ${health.error ? `<p class="badge badge-err" style="margin-top:.5rem">Error: ${escapeHtml(health.error)}</p>` : ""}
           ${extraContent}
         </div>`;
       };
@@ -399,7 +558,7 @@ export function createadminsyncServer(
         `Health: ${info.name}`,
         lb,
         `<div class="card">
-          <p>Overall status for <strong>${info.name}</strong>: ${allHealthy ? '<span class="badge badge-ok">Healthy</span>' : '<span class="badge badge-err">Issues detected</span>'}</p>
+          <p>Overall status for <strong>${escapeHtml(info.name)}</strong>: ${allHealthy ? '<span class="badge badge-ok">Healthy</span>' : '<span class="badge badge-err">Issues detected</span>'}</p>
         </div>
         ${results.map(renderAdapterCard).join("\n")}`,
       );
@@ -415,20 +574,25 @@ export function createadminsyncServer(
       if (!info) {
         sendHtml(
           res,
-          page("Not Found", lb, `<p>Unknown repo: ${req.params.repoName}</p>`),
+          page("Not Found", lb, `<p>Unknown repo: ${escapeHtml(req.params.repoName)}</p>`),
           404,
         );
         return;
       }
 
+      const safeName = escapeHtml(info.name);
+      const safeAdapters = info.adapters.map((a) => escapeHtml(a.name)).join(", ");
       const html = page(
         `Force Sync: ${info.name}`,
         lb,
         `<div class="card">
-          <p>This will read <strong>all</strong> documents from the <code>${info.name}</code> Firestore collection
-          and upsert them into all active target storage adapters (${info.adapters.map((a) => a.name).join(", ")}).</p>
+          <p>This will read <strong>all</strong> documents from the <code>${safeName}</code> Firestore collection
+          and upsert them into all active target storage adapters (${safeAdapters}).</p>
           <p class="muted" style="margin:.75rem 0">This may take a while for large collections.</p>
-          <form method="POST" action="${lb}/${info.name}/force-sync">
+          <form method="POST" action="${escapeHtml(lb)}/${encodeURIComponent(info.name)}/force-sync">
+            <label style="display:block;margin-bottom:.75rem">
+              <input type="checkbox" name="dryRun" value="true"> Dry run (scan &amp; validate serialization only, no writes)
+            </label>
             <button type="submit" class="btn btn-primary">Start Force Sync</button>
           </form>
         </div>`,
@@ -454,75 +618,15 @@ export function createadminsyncServer(
         return;
       }
 
-      let synced = 0;
-      let errors = 0;
-      const errorSamples: string[] = [];
-      const batchSize = 500;
-      const query = collRef.limit(batchSize);
-      let lastDoc: any = null;
-
-      try {
-        // eslint-disable-next-line no-constant-condition
-        while (true) {
-          const paginatedQuery = lastDoc ? query.startAfter(lastDoc) : query;
-          const snapshot = await paginatedQuery.get();
-          if (snapshot.empty) break;
-
-          const effectiveExclude = info.historyShadowKey
-            ? Array.from(
-                new Set([
-                  ...(info.repoCfg?.exclude ?? []),
-                  info.historyShadowKey,
-                ]),
-              )
-            : info.repoCfg?.exclude;
-
-          for (const doc of snapshot.docs) {
-            const data = doc.data() as Record<string, unknown>;
-            const docId = String(data[info.documentKey] ?? doc.id);
-            const serialized = serializeDocument(data, {
-              exclude: effectiveExclude,
-              columnMap: info.repoCfg?.columnMap,
-              flat: info.repoCfg?.flat,
-              transformDoc: info.repoCfg?.transformDoc,
-            });
-
-            try {
-              await handleMessage({
-                operation: "UPSERT",
-                repoName: info.name,
-                docId,
-                data: serialized,
-                timestamp: new Date().toISOString(),
-              });
-              synced++;
-            } catch (e: any) {
-              errors++;
-              const msg = e?.message ?? String(e);
-              console.error(
-                `[ForceSync:${info.name}] doc=${docId} failed:`,
-                e,
-              );
-              if (errorSamples.length < 5) errorSamples.push(`${docId}: ${msg}`);
-            }
-          }
-
-          lastDoc = snapshot.docs[snapshot.docs.length - 1];
-          if (snapshot.docs.length < batchSize) break;
-        }
-
-        // Flush all queues for this repo across its adapters
-        for (const adapter of info.adapters) {
-          const queueKey = `${info.name}:${adapter.name}`;
-          const queue = queues.get(queueKey) ?? queues.get(info.name);
-          if (queue) await queue.flush();
-        }
-      } catch (e: any) {
+      if (activeForceSyncs.has(info.name)) {
         if (isJsonRequest(req)) {
           sendJson(
             res,
-            { error: e?.message ?? String(e), synced, errors },
-            500,
+            {
+              error: `Force sync is already running for "${info.name}"`,
+              repo: info.name,
+            },
+            409,
           );
           return;
         }
@@ -532,45 +636,292 @@ export function createadminsyncServer(
             `Force Sync: ${info.name}`,
             lb,
             `<div class="card">
-              <p class="badge badge-err">Error: ${e?.message ?? String(e)}</p>
-              <p>Synced ${synced} docs before failure (${errors} errors).</p>
+              <p class="badge badge-warn">Already Running</p>
+              <p>A force sync is already in progress for <strong>${escapeHtml(info.name)}</strong>. Please wait for it to finish before starting another.</p>
             </div>`,
           ),
-          500,
+          409,
+        );
+        return;
+      }
+
+      activeForceSyncs.add(info.name);
+      try {
+        const dryRun = parseDryRun(req);
+        let scanned = 0;
+        let enqueued = 0;
+        let handlerErrors = 0;
+        const errorSamples: string[] = [];
+        const batchSize = 500;
+        const orderedRef =
+          typeof collRef.orderBy === "function"
+            ? collRef.orderBy(FieldPath.documentId())
+            : collRef;
+        const query = orderedRef.limit(batchSize);
+        let lastDoc: any = null;
+
+        const queueBaselines = new Map<
+          SyncQueue,
+          {
+            adapterName: string;
+            flushedEvents: number;
+            failedEvents: number;
+            lastErrorSeq: number;
+          }
+        >();
+
+        const collectQueueErrors = (): void => {
+          for (const [queue, base] of queueBaselines.entries()) {
+            if (typeof (queue as any).getStats !== "function") continue;
+            const stats = queue.getStats();
+            for (const entry of stats.recentErrors) {
+              if (entry.seq > base.lastErrorSeq) {
+                if (errorSamples.length < 5) {
+                  errorSamples.push(
+                    `[${base.adapterName}] flush failed (${entry.count} event(s)): ${entry.message}`,
+                  );
+                }
+              }
+            }
+            base.lastErrorSeq = stats.errorSeq;
+          }
+        };
+
+        const computeTotals = (): { synced: number; errors: number } => {
+          if (dryRun) {
+            return { synced: 0, errors: handlerErrors };
+          }
+          const statsEntries = Array.from(queueBaselines.entries()).filter(
+            ([q]) => typeof (q as any).getStats === "function",
           );
-        return;
+          if (statsEntries.length === 0) {
+            return { synced: enqueued, errors: handlerErrors };
+          }
+          let minFlushed = enqueued;
+          let totalFailed = 0;
+          for (const [queue, base] of statsEntries) {
+            const stats = queue.getStats();
+            const deltaFlushed = Math.max(
+              0,
+              stats.flushedEvents - base.flushedEvents,
+            );
+            const deltaFailed = Math.max(
+              0,
+              stats.failedEvents - base.failedEvents,
+            );
+            if (deltaFlushed < minFlushed) minFlushed = deltaFlushed;
+            totalFailed += deltaFailed;
+          }
+          return {
+            synced: minFlushed,
+            errors: handlerErrors + totalFailed,
+          };
+        };
+
+        const effectiveExclude = info.historyShadowKey
+          ? Array.from(
+              new Set([
+                ...(info.repoCfg?.exclude ?? []),
+                info.historyShadowKey,
+              ]),
+            )
+          : info.repoCfg?.exclude;
+
+        try {
+          if (!dryRun) {
+            // Drain any pre-existing buffered events before snapshotting baselines
+            // so prior traffic is not attributed to this force-sync run.
+            const preExisting = getActiveQueuesForRepo(info, queues);
+            for (const { adapterName, queue } of preExisting) {
+              await queue.flush();
+              if (typeof (queue as any).getStats === "function") {
+                const s = queue.getStats();
+                queueBaselines.set(queue, {
+                  adapterName,
+                  flushedEvents: s.flushedEvents,
+                  failedEvents: s.failedEvents,
+                  lastErrorSeq: s.errorSeq,
+                });
+              } else {
+                queueBaselines.set(queue, {
+                  adapterName,
+                  flushedEvents: 0,
+                  failedEvents: 0,
+                  lastErrorSeq: 0,
+                });
+              }
+            }
+          }
+
+          // eslint-disable-next-line no-constant-condition
+          while (true) {
+            const paginatedQuery = lastDoc ? query.startAfter(lastDoc) : query;
+            let pageReadStartedAt = Date.now();
+            const snapshot = await getPageWithRetry<{
+              empty: boolean;
+              docs: any[];
+            }>(() => {
+              pageReadStartedAt = Date.now();
+              return paginatedQuery.get();
+            });
+            if (snapshot.empty || snapshot.docs.length === 0) break;
+
+            for (const doc of snapshot.docs) {
+              scanned++;
+              let docId = String(doc.id ?? "unknown");
+              try {
+                const data = doc.data() as Record<string, unknown>;
+                docId = String(data?.[info.documentKey] ?? doc.id);
+                const serialized = serializeDocument(data, {
+                  exclude: effectiveExclude,
+                  columnMap: info.repoCfg?.columnMap,
+                  flat: info.repoCfg?.flat,
+                  transformDoc: info.repoCfg?.transformDoc,
+                });
+
+                if (!dryRun) {
+                  await handleMessage({
+                    operation: "UPSERT",
+                    repoName: info.name,
+                    docId,
+                    data: serialized,
+                    timestamp: new Date(pageReadStartedAt).toISOString(),
+                    version: pageReadStartedAt,
+                  });
+                  enqueued++;
+                }
+              } catch (e: any) {
+                handlerErrors++;
+                const msg = e?.message ?? String(e);
+                console.error(
+                  `[ForceSync:${info.name}] doc=${docId} failed:`,
+                  e,
+                );
+                if (errorSamples.length < 5) {
+                  errorSamples.push(`${docId}: ${msg}`);
+                }
+              }
+            }
+
+            // Apply backpressure: flush all active adapter queues at the end of
+            // each page before reading the next page from Firestore.
+            if (!dryRun) {
+              const activeQueues = getActiveQueuesForRepo(info, queues);
+              for (const { adapterName, queue } of activeQueues) {
+                if (!queueBaselines.has(queue)) {
+                  queueBaselines.set(queue, {
+                    adapterName,
+                    flushedEvents: 0,
+                    failedEvents: 0,
+                    lastErrorSeq: 0,
+                  });
+                }
+                await queue.flush();
+              }
+              collectQueueErrors();
+            }
+
+            lastDoc = snapshot.docs[snapshot.docs.length - 1];
+            if (snapshot.docs.length < batchSize) break;
+          }
+        } catch (e: any) {
+          if (!dryRun) {
+            for (const { adapterName, queue } of getActiveQueuesForRepo(
+              info,
+              queues,
+            )) {
+              if (!queueBaselines.has(queue)) {
+                queueBaselines.set(queue, {
+                  adapterName,
+                  flushedEvents: 0,
+                  failedEvents: 0,
+                  lastErrorSeq: 0,
+                });
+              }
+            }
+            collectQueueErrors();
+          }
+          const { synced, errors } = computeTotals();
+          const errMsg = e?.message ?? String(e);
+          if (isJsonRequest(req)) {
+            sendJson(
+              res,
+              {
+                error: errMsg,
+                ...(dryRun && { dryRun: true }),
+                scanned,
+                synced,
+                errors,
+                ...(errorSamples.length > 0 && { errorSamples }),
+              },
+              500,
+            );
+            return;
+          }
+          sendHtml(
+            res,
+            page(
+              `Force Sync: ${info.name}`,
+              lb,
+              `<div class="card">
+                <p class="badge badge-err">Error: ${escapeHtml(errMsg)}</p>
+                <p>Scanned ${scanned} docs, synced ${synced} docs before failure (${errors} errors).</p>
+              </div>`,
+            ),
+            500,
+          );
+          return;
+        }
+
+        const { synced, errors } = computeTotals();
+
+        if (isJsonRequest(req)) {
+          sendJson(res, {
+            ...(dryRun && { dryRun: true }),
+            repo: info.name,
+            table: info.tableName,
+            scanned,
+            synced,
+            errors,
+            ...(errorSamples.length > 0 && { errorSamples }),
+          });
+          return;
+        }
+
+        const errorBlock =
+          errorSamples.length > 0
+            ? `<details style="margin-top:1rem"><summary>First ${errorSamples.length} error(s)</summary>
+                <pre style="white-space:pre-wrap">${errorSamples
+                  .map((s) => escapeHtml(s))
+                  .join("\n\n")}</pre></details>`
+            : "";
+
+        const safeAdapters = info.adapters
+          .map((a) => escapeHtml(a.name))
+          .join(", ");
+
+        const statusBadge = dryRun
+          ? `<p class="badge ${errors > 0 ? "badge-warn" : "badge-ok"}">${errors > 0 ? "Dry run completed with errors" : "Dry run complete"}</p>`
+          : `<p class="badge ${errors > 0 ? "badge-warn" : "badge-ok"}">${errors > 0 ? "Completed with errors" : "Complete"}</p>`;
+
+        const summaryLine = dryRun
+          ? `<p>Dry run scanned <strong>${scanned}</strong> documents (0 synced, no writes performed).</p>`
+          : `<p>Scanned <strong>${scanned}</strong> documents, synced <strong>${synced}</strong> documents to targets (${safeAdapters}).</p>`;
+
+        const html = page(
+          `Force Sync: ${info.name}`,
+          lb,
+          `<div class="card">
+            ${statusBadge}
+            ${summaryLine}
+            ${errors > 0 ? `<p class="badge badge-warn">${errors} error(s)</p>` : ""}
+            ${errorBlock}
+          </div>`,
+        );
+        sendHtml(res, html);
+      } finally {
+        activeForceSyncs.delete(info.name);
       }
-
-      if (isJsonRequest(req)) {
-        sendJson(res, {
-          repo: info.name,
-          table: info.tableName,
-          synced,
-          errors,
-          ...(errorSamples.length > 0 && { errorSamples }),
-        });
-        return;
-      }
-
-      const errorBlock =
-        errorSamples.length > 0
-          ? `<details style="margin-top:1rem"><summary>First ${errorSamples.length} error(s)</summary>
-              <pre style="white-space:pre-wrap">${errorSamples
-                .map((s) => s.replace(/[<>&]/g, (c) => `&#${c.charCodeAt(0)};`))
-                .join("\n\n")}</pre></details>`
-          : "";
-
-      const html = page(
-        `Force Sync: ${info.name}`,
-        lb,
-        `<div class="card">
-          <p class="badge ${errors > 0 ? "badge-warn" : "badge-ok"}">${errors > 0 ? "Completed with errors" : "Complete"}</p>
-          <p>Synced <strong>${synced}</strong> documents to targets (${info.adapters.map((a) => a.name).join(", ")}).</p>
-          ${errors > 0 ? `<p class="badge badge-warn">${errors} error(s)</p>` : ""}
-          ${errorBlock}
-        </div>`,
-      );
-      sendHtml(res, html);
     });
   }
 
@@ -834,21 +1185,21 @@ export function createadminsyncServer(
             let fixHtml = "";
             if (c.fix) {
               const parts: string[] = [];
-              if (c.fix.hint) parts.push(`<p class="muted">${c.fix.hint}</p>`);
-              if (c.fix.gcloud) parts.push(`<pre>$ ${c.fix.gcloud}</pre>`);
+              if (c.fix.hint) parts.push(`<p class="muted">${escapeHtml(c.fix.hint)}</p>`);
+              if (c.fix.gcloud) parts.push(`<pre>$ ${escapeHtml(c.fix.gcloud)}</pre>`);
               if (c.fix.console)
                 parts.push(
-                  `<p><a href="${c.fix.console}" target="_blank">Open GCP Console →</a></p>`,
+                  `<p><a href="${escapeHtml(c.fix.console)}" target="_blank">Open GCP Console →</a></p>`,
                 );
               fixHtml = `<div style="margin-top:.5rem">${parts.join("")}</div>`;
             }
             return `<tr>
               <td>${statusIcon(c.status)}</td>
-              <td><strong>${c.name}</strong><br><span class="muted">${c.message}</span>${fixHtml}</td>
+              <td><strong>${escapeHtml(c.name)}</strong><br><span class="muted">${escapeHtml(c.message)}</span>${fixHtml}</td>
             </tr>`;
           })
           .join("\n");
-        return `<h2>${title}</h2>
+        return `<h2>${escapeHtml(title)}</h2>
           <table><thead><tr><th style="width:80px">Status</th><th>Check</th></tr></thead>
           <tbody>${rows}</tbody></table>`;
       };
@@ -862,7 +1213,7 @@ export function createadminsyncServer(
         "Config Check",
         lb,
         `<div class="card">
-          <p>Project: <code>${project}</code> ${overallBadge}</p>
+          <p>Project: <code>${escapeHtml(project)}</code> ${overallBadge}</p>
           ${renderSection("BigQuery", grouped.bigquery)}
           ${renderSection("Meilisearch", grouped.meilisearch)}
           ${renderSection("Pub/Sub", grouped.pubsub)}
