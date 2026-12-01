@@ -1,9 +1,13 @@
-import type {
+import {
+  Filter,
   Query,
-  QueryDocumentSnapshot,
-  QuerySnapshot,
+  type QueryDocumentSnapshot,
+  type QuerySnapshot,
 } from "firebase-admin/firestore";
 import type { QueryOptions, WhereClause } from "./shared/types";
+
+const MAX_FIRESTORE_DNF_DISJUNCTIONS = 30;
+const MAX_FIRESTORE_DNF_FILTER_COMPONENTS = 99; // 100 max minus 1 for subcollection parent path
 
 const DOCUMENT_ID_FIELD = "__name__";
 const INEQUALITY_OPERATORS = new Set<string>([
@@ -657,51 +661,229 @@ function cartesianProduct<T>(arrays: T[][]): T[][] {
   return result;
 }
 
+function supportsNativeCompositeFilter(baseQuery: Query): boolean {
+  return (
+    typeof Filter?.or === "function" &&
+    typeof Filter?.and === "function" &&
+    typeof Filter?.where === "function" &&
+    typeof Query === "function" &&
+    baseQuery instanceof Query
+  );
+}
+
+/**
+ * Check whether an OR query fits within Firestore's native Filter.or() limits:
+ * - No clause needs >30 array splitting and no empty array on array-based operators
+ * - No `not-in` operator (Firestore forbids combining `not-in` with `OR`)
+ * - At most 1 `!=` clause across the query
+ * - At most 1 `array-contains` / `array-contains-any` clause per DNF branch
+ * - Total DNF disjunctions <= 30 and total DNF filter components <= 99
+ */
+function canUseNativeOrFilter<T>(
+  baseClauses: WhereClause<T>[],
+  rawGroups: WhereClause<T>[][],
+): boolean {
+  if (rawGroups.length < 2) return false;
+
+  let totalNotEqualClauses = 0;
+
+  const isClauseCompatible = (clause: WhereClause<T>): boolean => {
+    const [, operator, value] = clause;
+    if (needsSplitting(clause)) return false;
+    if (operator === "not-in") return false;
+    if (
+      (operator === "in" || operator === "array-contains-any") &&
+      (!Array.isArray(value) || value.length === 0)
+    ) {
+      return false;
+    }
+    if (operator === "!=") {
+      totalNotEqualClauses++;
+      if (totalNotEqualClauses > 1) return false;
+    }
+    return true;
+  };
+
+  for (const clause of baseClauses) {
+    if (!isClauseCompatible(clause)) return false;
+  }
+
+  let totalDisjunctions = 0;
+  let totalFilterComponents = 0;
+
+  for (const group of rawGroups) {
+    for (const clause of group) {
+      if (!isClauseCompatible(clause)) return false;
+    }
+
+    const fullGroup: WhereClause<T>[] = [...baseClauses, ...group];
+    let arrayContainsOps = 0;
+    let branchDisjunctions = 1;
+
+    for (const [, operator, value] of fullGroup) {
+      if (operator === "array-contains" || operator === "array-contains-any") {
+        arrayContainsOps++;
+        if (arrayContainsOps > 1) return false;
+      }
+      if (operator === "in" || operator === "array-contains-any") {
+        branchDisjunctions *= (value as unknown[]).length;
+      } else if (operator === "!=") {
+        branchDisjunctions *= 2;
+      }
+      if (
+        totalDisjunctions + branchDisjunctions >
+        MAX_FIRESTORE_DNF_DISJUNCTIONS
+      ) {
+        return false;
+      }
+    }
+
+    totalDisjunctions += branchDisjunctions;
+    totalFilterComponents += branchDisjunctions * fullGroup.length;
+    if (totalFilterComponents > MAX_FIRESTORE_DNF_FILTER_COMPONENTS) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function buildNativeOrCountQuery<T>(
+  baseQuery: Query,
+  baseClauses: WhereClause<T>[],
+  rawGroups: WhereClause<T>[][],
+): Query {
+  const branchFilters: Filter[] = rawGroups.map((group) => {
+    const clauseFilters = group.map(([field, operator, value]) =>
+      Filter.where(String(field), operator, value),
+    );
+    return clauseFilters.length === 1
+      ? clauseFilters[0]!
+      : Filter.and(...clauseFilters);
+  });
+
+  const q =
+    baseClauses.length > 0
+      ? applyWhereClausesToQuery(baseQuery, baseClauses)
+      : baseQuery;
+
+  return q.where(Filter.or(...branchFilters));
+}
+
+function isMissingIndexFallbackError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const fe = err as { code?: unknown; message?: unknown };
+  if (fe.code === 9) return true;
+  if (typeof fe.code === "string") {
+    const normalized = fe.code.toLowerCase();
+    if (
+      normalized === "failed-precondition" ||
+      normalized === "failed_precondition"
+    ) {
+      return true;
+    }
+  }
+  return typeof fe.message === "string" && fe.message.includes("requires an index");
+}
+
+function isFallbackableFirestoreCountError(err: unknown): boolean {
+  if (isMissingIndexFallbackError(err)) return true;
+  if (typeof err !== "object" || err === null) return false;
+  const code = (err as { code?: unknown }).code;
+  if (code === 3) return true;
+  if (typeof code === "string") {
+    const normalized = code.toLowerCase();
+    return normalized === "invalid-argument" || normalized === "invalid_argument";
+  }
+  return false;
+}
+
+async function countConjunction<T>(
+  baseQuery: Query,
+  clauses: WhereClause<T>[],
+): Promise<{ count: number; isExact: boolean }> {
+  if (clauses.length === 0) {
+    const snapshot = await baseQuery.count().get();
+    return { count: snapshot.data().count, isExact: true };
+  }
+  const needsSplit = clauses.some(needsSplitting);
+  if (!needsSplit) {
+    const q = applyWhereClausesToQuery(baseQuery, clauses);
+    const snapshot = await q.count().get();
+    return { count: snapshot.data().count, isExact: true };
+  }
+  const splitClauses: WhereClause<T>[][] = clauses.map(splitWhereClause);
+  const combinations = cartesianProduct(splitClauses);
+  const snapshots = await Promise.all(
+    combinations.map((combination) =>
+      applyWhereClausesToQuery(baseQuery, combination).count().get(),
+    ),
+  );
+  const total = snapshots.reduce((acc, s) => acc + s.data().count, 0);
+  const hasSplitArrayContainsAny = clauses.some(
+    (clause) => clause[1] === "array-contains-any" && needsSplitting(clause),
+  );
+  return { count: total, isExact: !hasSplitArrayContainsAny };
+}
+
 /**
  * Build and count query using server-side aggregate count().
  * Returns { count, isExact }.
- * Exact for AND queries and split IN queries.
- * Estimated for OR queries due to potential overlapping documents across branches.
+ * - Exact (`isExact: true`) for AND queries, split `in` queries, single-branch OR
+ *   queries, and multi-branch OR queries eligible for Firestore's native `Filter.or()`
+ *   (<= 30 DNF disjunctions, server-side deduplicated).
+ * - Estimated (`isExact: false`) when falling back to summing parallel branch counts
+ *   (e.g. > 30 DNF disjunctions, incompatible operators, missing composite index for
+ *   `Filter.or()`, or split `array-contains-any` > 30 values).
  */
 export async function buildAndCountQuery<T>(
   baseQuery: Query,
   options: QueryOptions<T>,
+  onNativeIndexError?: (error: unknown) => void,
 ): Promise<{ count: number; isExact: boolean }> {
-  const hasOrWhere = options.orWhere && options.orWhere.length > 0;
-  const hasOrWhereGroups =
-    options.orWhereGroups && options.orWhereGroups.length > 0;
-
-  // Case 1: Pure AND query
-  if (!hasOrWhere && !hasOrWhereGroups) {
-    if (!options.where || options.where.length === 0) {
-      const snapshot = await baseQuery.count().get();
-      return { count: snapshot.data().count, isExact: true };
-    }
-    const needsSplit = options.where.some(needsSplitting);
-    if (!needsSplit) {
-      const q = applyWhereClausesToQuery(baseQuery, options.where);
-      const snapshot = await q.count().get();
-      return { count: snapshot.data().count, isExact: true };
-    }
-    const splitClauses: WhereClause<T>[][] =
-      options.where.map(splitWhereClause);
-    const combinations = cartesianProduct(splitClauses);
-    const snapshots = await Promise.all(
-      combinations.map((combination) =>
-        applyWhereClausesToQuery(baseQuery, combination).count().get(),
-      ),
-    );
-    const total = snapshots.reduce((acc, s) => acc + s.data().count, 0);
-    return { count: total, isExact: true };
-  }
-
-  // Case 2: OR query
   const baseClauses: WhereClause<T>[] = options.where ?? [];
   const rawGroups: WhereClause<T>[][] = [
     ...(options.orWhere?.map((clause) => [clause]) ?? []),
     ...(options.orWhereGroups ?? []),
-  ];
+  ].filter((group) => group.length > 0);
 
+  // Case 1: Pure AND query
+  if (rawGroups.length === 0) {
+    return countConjunction(baseQuery, baseClauses);
+  }
+
+  // Case 2a: Single OR branch — equivalent to a pure AND query
+  if (rawGroups.length === 1) {
+    return countConjunction(baseQuery, [...baseClauses, ...rawGroups[0]!]);
+  }
+
+  // Case 2b: Multi-branch OR query — prefer Firestore native Filter.or() for exact
+  // server-side deduplicated counts, falling back to per-branch counts on structural
+  // or missing-index errors.
+  let nativeIndexFallbackError: unknown;
+  if (
+    supportsNativeCompositeFilter(baseQuery) &&
+    canUseNativeOrFilter(baseClauses, rawGroups)
+  ) {
+    try {
+      const nativeQuery = buildNativeOrCountQuery(
+        baseQuery,
+        baseClauses,
+        rawGroups,
+      );
+      const snapshot = await nativeQuery.count().get();
+      return { count: snapshot.data().count, isExact: true };
+    } catch (err) {
+      if (!isFallbackableFirestoreCountError(err)) {
+        throw err;
+      }
+      if (isMissingIndexFallbackError(err)) {
+        nativeIndexFallbackError = err;
+      }
+    }
+  }
+
+  // Fallback: run .count() per branch in parallel and sum
   const allQueries: Query[] = [];
   for (const orGroup of rawGroups) {
     const fullGroup: WhereClause<T>[] = [...baseClauses, ...orGroup];
@@ -721,6 +903,9 @@ export async function buildAndCountQuery<T>(
 
   const snapshots = await Promise.all(allQueries.map((q) => q.count().get()));
   const total = snapshots.reduce((acc, s) => acc + s.data().count, 0);
+  if (nativeIndexFallbackError !== undefined) {
+    onNativeIndexError?.(nativeIndexFallbackError);
+  }
   return { count: total, isExact: false };
 }
 

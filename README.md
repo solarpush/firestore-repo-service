@@ -239,7 +239,7 @@ const page = await repos.posts.query.paginate({
   include: [{ relation: "userId", select: ["docId", "name", "email"] }],
 });
 console.log(page.totalCount);        // e.g. 142
-console.log(page.totalCountIsExact); // true for AND queries, false for OR queries
+console.log(page.totalCountIsExact); // true (exact, incl. native Filter.or <= 30 DNF), false on fallback
 ```
 
 ### Aggregations

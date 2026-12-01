@@ -25,7 +25,7 @@ export interface PaginationResult<T> {
   pageSize: number;
   /** Total count of items matching the query (when withTotal is true) */
   totalCount?: number;
-  /** Whether totalCount is exact (true) or estimated due to OR conditions (false) */
+  /** Whether totalCount is exact (true) or estimated via branch-sum fallback (false) */
   totalCountIsExact?: boolean;
 }
 
@@ -42,6 +42,12 @@ export interface PaginationOptions<T> extends Omit<QueryOptions<T>, "limit"> {
   direction?: "next" | "prev";
   /** Whether to calculate and return total count of matching items */
   withTotal?: boolean;
+  /**
+   * Optional callback invoked if Firestore's native `Filter.or().count()`
+   * encounters a missing composite index (`FAILED_PRECONDITION`) and safely
+   * falls back to summing per-branch counts (`totalCountIsExact: false`).
+   */
+  onCountIndexError?: (error: unknown) => void;
 }
 
 /**
@@ -100,9 +106,11 @@ export async function executePaginatedQuery<T>(
   baseQuery: Query,
   options: PaginationOptions<T>,
 ): Promise<PaginationResult<T>> {
+  const { onCountIndexError, ...baseOptions } = options;
+
   // Prepare options with cursor-based pagination
   const queryOptions: QueryOptions<T> = {
-    ...options,
+    ...baseOptions,
     limit: options.pageSize + 1, // Fetch one extra to check if there's a next page
   };
 
@@ -119,7 +127,7 @@ export async function executePaginatedQuery<T>(
   const [snapshot, countResult] = await Promise.all([
     buildAndExecuteQuery(baseQuery, queryOptions),
     options.withTotal
-      ? buildAndCountQuery(baseQuery, options)
+      ? buildAndCountQuery(baseQuery, baseOptions, onCountIndexError)
       : Promise.resolve(undefined),
   ]);
 

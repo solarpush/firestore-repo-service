@@ -131,8 +131,8 @@ Envoyez des conditions de filtrage complexes incluant `where` (ET), `orWhere` (O
 ```
 
 **Comportement du décompte total (`withTotal`) :**
-- **Requêtes ET pures & requêtes `in` découpées** : Agrégation serveur native `.count()`. `totalCountIsExact` vaut `true`.
-- **Requêtes OU (`orWhere`, `orWhereGroups`)** : Agrégation serveur `.count()` exécutée en parallèle sur chaque branche du OU. Ultra rapide et économique (`1000 docs = 1 lecture d'index`). `totalCountIsExact` vaut `false` (décompte estimé suite au chevauchement possible des branches).
+- **Requêtes ET pures & requêtes `in` découpées** : Agrégation serveur native `.count()`. `totalCountIsExact` vaut `true` (pour un `array-contains-any` > 30 valeurs découpé, `totalCountIsExact` vaut `false`).
+- **Requêtes OU (`orWhere`, `orWhereGroups`)** : Utilise l'agrégation serveur native Firestore `Filter.or().count()` lorsque la requête est éligible (≤ 30 disjonctions DNF, opérateurs compatibles, index composites présents) — déduplication côté serveur et `totalCountIsExact: true`. Bascule automatiquement sur des `.count()` parallèles par branche (`totalCountIsExact: false`) en cas de dépassement des limites Firestore ou d'index composite manquant.
 
 ---
 

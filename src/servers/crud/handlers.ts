@@ -90,6 +90,46 @@ function sendError(c: any, error: string, status = 400) {
 }
 
 /**
+ * Invoke the user's `indexesError` / `onIndexError` callback when a missing
+ * composite index error is detected. Always wrapped in try/catch so a failing
+ * callback never masks the response.
+ */
+async function notifyIndexError(
+  c: any,
+  err: unknown,
+  ctx: QueryErrorContext & { repoName?: string },
+  verbose: boolean,
+  onIndexError?: IndexErrorCallback,
+  nonFatal?: boolean,
+): Promise<ReturnType<typeof toQueryError>> {
+  const qe = toQueryError(err, ctx);
+  if (qe.type === "index" && qe.indexUrl && onIndexError) {
+    try {
+      const res = onIndexError({
+        indexUrl: qe.indexUrl,
+        repoName: ctx.repoName ?? "",
+        path: ctx.path,
+        isGroup: ctx.isGroup,
+        filters: ctx.filters,
+        sort: ctx.sort,
+        error: err,
+        c,
+        ...(nonFatal ? { nonFatal: true } : {}),
+      });
+      if (res instanceof Promise) {
+        await res;
+      }
+    } catch (cbErr) {
+      if (verbose) {
+        // eslint-disable-next-line no-console
+        console.error("[crudServer] Error in indexesError callback:", cbErr);
+      }
+    }
+  }
+  return qe;
+}
+
+/**
  * Send a structured error response. When the underlying Firestore error is a
  * missing-index (`FAILED_PRECONDITION` / code 9), include `errorType: "index"`
  * and an `indexUrl` pointing to the Firebase Console index-creation wizard —
@@ -103,7 +143,7 @@ async function sendQueryError(
   verbose: boolean,
   onIndexError?: IndexErrorCallback,
 ) {
-  const qe = toQueryError(err, ctx);
+  const qe = await notifyIndexError(c, err, ctx, verbose, onIndexError);
   const isIndex = qe.type === "index";
   const status = isIndex ? 424 : 500;
   const message = isIndex
@@ -116,28 +156,6 @@ async function sendQueryError(
     payload.errorType = "index";
     if (qe.indexUrl) {
       payload.indexUrl = qe.indexUrl;
-      if (onIndexError) {
-        try {
-          const res = onIndexError({
-            indexUrl: qe.indexUrl,
-            repoName: ctx.repoName ?? "",
-            path: ctx.path,
-            isGroup: ctx.isGroup,
-            filters: ctx.filters,
-            sort: ctx.sort,
-            error: err,
-            c,
-          });
-          if (res instanceof Promise) {
-            await res;
-          }
-        } catch (cbErr) {
-          if (verbose) {
-            // eslint-disable-next-line no-console
-            console.error("[crudServer] Error in indexesError callback:", cbErr);
-          }
-        }
-      }
     }
   }
   return sendJson(c, payload, status);
@@ -1103,8 +1121,34 @@ export function createCrudHandlers(
         queryOptions.include = includes as any;
       }
 
+      // Capture non-fatal missing-index error if native Filter.or().count() falls back
+      let countIndexError: unknown;
+      if (withTotal && onIndexError) {
+        queryOptions.onCountIndexError = (err: unknown) => {
+          countIndexError = err;
+        };
+      }
+
       // Execute query
       const result = await entry.repo.query.paginate(queryOptions);
+
+      if (countIndexError !== undefined && onIndexError) {
+        await notifyIndexError(
+          c,
+          countIndexError,
+          {
+            repoName: params.repoName || entry.name,
+            ref: entry.repo.ref,
+            path: entry.path,
+            isGroup: !!entry.isGroup,
+            filters: ctxFilters,
+          },
+          verbose,
+          onIndexError,
+          true,
+        );
+      }
+
       const filteredItems = await applyRowFilter(
         entry,
         userOf(c),
@@ -1366,8 +1410,34 @@ export function createCrudHandlers(
         queryOptions.select = body.select;
       }
 
+      // Capture non-fatal missing-index error if native Filter.or().count() falls back
+      let countIndexError: unknown;
+      if (withTotal && onIndexError) {
+        queryOptions.onCountIndexError = (err: unknown) => {
+          countIndexError = err;
+        };
+      }
+
       // Execute query
       const result = await entry.repo.query.paginate(queryOptions);
+
+      if (countIndexError !== undefined && onIndexError) {
+        await notifyIndexError(
+          c,
+          countIndexError,
+          {
+            repoName: params.repoName || entry.name,
+            ref: entry.repo.ref,
+            path: entry.path,
+            isGroup: !!entry.isGroup,
+            filters: ctxFilters,
+          },
+          verbose,
+          onIndexError,
+          true,
+        );
+      }
+
       const filteredItems = await applyRowFilter(
         entry,
         userOf(c),

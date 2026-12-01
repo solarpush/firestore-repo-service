@@ -131,8 +131,8 @@ Send complex filter conditions including `where` (AND), `orWhere` (simple OR), a
 ```
 
 **Total Count Behavior (`withTotal`):**
-- **Pure AND queries & split `in` clauses**: Uses server-side `.count()` aggregation. `totalCountIsExact` is `true`.
-- **OR queries (`orWhere`, `orWhereGroups`)**: Executes parallel server-side `.count()` queries across OR branches. Fast and lightweight (`1000 docs = 1 index read`). `totalCountIsExact` is `false` (estimated due to potential branch overlap).
+- **Pure AND queries & split `in` clauses**: Uses server-side `.count()` aggregation. `totalCountIsExact` is `true` (for split `array-contains-any` > 30 values, `totalCountIsExact` is `false`).
+- **OR queries (`orWhere`, `orWhereGroups`)**: Uses Firestore's native `Filter.or()` server-side `.count()` aggregation when eligible (≤ 30 DNF disjunctions, compatible operators, composite indexes present) — deduplicated on the server with `totalCountIsExact: true`. Automatically falls back to parallel per-branch `.count()` aggregation (`totalCountIsExact: false`) when Firestore limits or missing composite indexes prevent native `Filter.or()`.
 
 ---
 

@@ -177,7 +177,7 @@ function listResponse(
                 totalCountIsExact: {
                   type: "boolean",
                   description:
-                    "Whether totalCount is exact (true) or estimated due to OR conditions (false)",
+                    "Whether totalCount is exact (true) or estimated via parallel branch-sum fallback (false)",
                 },
               },
               required: ["items", "hasNextPage", "hasPrevPage"],

@@ -128,7 +128,7 @@ const page1 = await repos.posts.query.paginate({
 // page1.nextCursor        → DocumentSnapshot | undefined
 // page1.prevCursor        → DocumentSnapshot | undefined
 // page1.totalCount        → number (e.g. 142)
-// page1.totalCountIsExact → boolean (true for AND queries, false for OR queries)
+// page1.totalCountIsExact → boolean (true when exact incl. native Filter.or, false on fallback)
 
 // Next page
 const page2 = await repos.posts.query.paginate({
@@ -146,7 +146,7 @@ const prev = await repos.posts.query.paginate({
 ```
 
 ::: tip Server-side count performance (`withTotal`)
-When `withTotal: true` is passed, total document count is computed via Firestore's native `.count()` server-side aggregation (**1 index read per 1,000 documents**). For `orWhere` and `orWhereGroups`, counts across branches are aggregated in parallel (fast estimation without fetching document payloads).
+When `withTotal: true` is passed, total document count is computed via Firestore's native `.count()` server-side aggregation (**1 index read per 1,000 documents**). For `orWhere` and `orWhereGroups`, Firestore's native `Filter.or()` is used automatically when eligible (≤ 30 DNF disjunctions) to return an exact, deduplicated count (`totalCountIsExact: true`), falling back to parallel per-branch `.count()` estimation (`totalCountIsExact: false`) otherwise.
 :::
 
 ### Paginate with filters and OR

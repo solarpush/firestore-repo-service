@@ -979,6 +979,12 @@ export interface IndexErrorContext {
   error: unknown;
   /** Hono Context (provides access to req, headers, auth user, etc.) */
   c?: any;
+  /**
+   * `true` when the missing index only affected the native `Filter.or().count()`
+   * optimization and the request still succeeded (`200 OK`) via the branch-sum
+   * fallback (`totalCountIsExact: false`). `undefined` for fatal `424` index errors.
+   */
+  nonFatal?: boolean;
 }
 
 /**
@@ -1037,7 +1043,7 @@ export interface ListResponseData<T = unknown> {
   hasPrevPage: boolean;
   /** Total count of items matching the query (when withTotal is true) */
   totalCount?: number;
-  /** Whether totalCount is exact (true) or estimated due to OR conditions (false) */
+  /** Whether totalCount is exact (true) or estimated via branch-sum fallback (false) */
   totalCountIsExact?: boolean;
 }
 
