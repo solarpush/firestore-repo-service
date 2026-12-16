@@ -73,6 +73,7 @@ export {
   createEffects,
   createMutations,
   createRules,
+  unfoldDotNotation,
 } from "./crud/index";
 export type {
   AnyCrudHooks,

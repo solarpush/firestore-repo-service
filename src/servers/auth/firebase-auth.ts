@@ -155,15 +155,15 @@ export interface FirebaseAuthConfig<TContext = unknown> {
 
   /**
    * Authorization callback. Receives the verified token claims and returns:
-   * - a context object → request is allowed, exposed as `req.user.context`,
-   * - `null` → request is rejected (401 / redirect to login).
+   * - a context value → request is allowed, exposed as `req.user.context`,
+   * - `null` or `false` → request is rejected (401 / redirect to login).
    *
    * If omitted, the default policy allows any authenticated user with
    * `context = null`.
    */
   allow?: (
     user: Omit<AuthUser, "context">,
-  ) => TContext | null | Promise<TContext | null>;
+  ) => TContext | null | false | Promise<TContext | null | false>;
 
   // ── Cookie mode options ────────────────────────────────────────────────
   /**
@@ -435,6 +435,7 @@ export function firebaseAuth<TContext = unknown>(
   // — where there is no separate URL prefix per route — work too). ──────
   const sessionHandler = createSessionHandler({
     getAuth: config.getAuth,
+    allow: config.allow,
     cookieName,
     ttlDays,
     secure,
@@ -625,7 +626,7 @@ export function firebaseAuth<TContext = unknown>(
       claims: decoded as Record<string, unknown>,
     };
 
-    let context: TContext | null;
+    let context: TContext | null | false;
     try {
       context = config.allow
         ? await config.allow(baseUser)
@@ -634,7 +635,7 @@ export function firebaseAuth<TContext = unknown>(
       context = null;
     }
 
-    if (config.allow && context === null) {
+    if (config.allow && (context === null || context === false)) {
       rejectUnauthenticated(req, res);
       return;
     }

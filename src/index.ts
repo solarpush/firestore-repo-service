@@ -560,6 +560,7 @@ export {
   createRules,
   createServers,
   MiniRouter,
+  unfoldDotNotation,
 } from "./servers/index";
 export type {
   AdminRepoConfig,

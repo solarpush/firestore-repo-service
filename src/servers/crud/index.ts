@@ -326,6 +326,7 @@ export {
   computeDeepDiff,
   createBeforeRules,
   createRules,
+  unfoldDotNotation,
 } from "./rules";
 export {
   applyMutations,

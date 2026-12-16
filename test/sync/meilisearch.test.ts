@@ -334,4 +334,13 @@ describe("MeilisearchAdapter", () => {
 
     expect(adapter.name).toBe("meilisearch");
   });
+
+  test("lazy-loads meilisearch package via { host, apiKey } (supports Meilisearch >= 0.55 & MeiliSearch < 0.55)", () => {
+    const adapter = new MeilisearchAdapter({
+      host: "http://127.0.0.1:7700",
+      apiKey: "test-key",
+    });
+    expect(typeof adapter.client.index).toBe("function");
+    expect(typeof adapter.client.getIndex).toBe("function");
+  });
 });

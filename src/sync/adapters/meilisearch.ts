@@ -19,6 +19,7 @@
  * ```
  */
 
+import { createRequire } from "node:module";
 import type { z } from "zod";
 import { unflattenDocument } from "../serializer";
 import type {
@@ -167,8 +168,32 @@ export interface MeilisearchAdapterOptions<
   transformDoc?: (doc: Record<string, unknown>) => Record<string, unknown>;
 }
 
-/** Lazy-loader for the optional `meilisearch` peer dependency. */
-function loadMeilisearchClient(options: MeilisearchAdapterOptions<any>): MeilisearchLike {
+function instantiateMeilisearch(
+  mod: any,
+  options: MeilisearchAdapterOptions<any>,
+): MeilisearchLike {
+  // `meilisearch` >= 0.55 exports `Meilisearch` (lowercase 's'); < 0.55 exported `MeiliSearch`.
+  const Ctor =
+    mod?.Meilisearch ??
+    mod?.MeiliSearch ??
+    mod?.default?.Meilisearch ??
+    mod?.default?.MeiliSearch ??
+    (typeof mod?.default === "function" ? mod.default : undefined);
+  if (typeof Ctor !== "function") {
+    throw new Error(
+      'Could not find `Meilisearch` / `MeiliSearch` constructor in the "meilisearch" package.',
+    );
+  }
+  return new Ctor({
+    host: options.host,
+    apiKey: options.apiKey,
+  });
+}
+
+/** Sync lazy-loader for the optional `meilisearch` peer dependency (`adapter.client` getter). */
+function loadMeilisearchClientSync(
+  options: MeilisearchAdapterOptions<any>,
+): MeilisearchLike {
   if (options.client) return options.client;
   if (!options.host) {
     throw new Error(
@@ -176,12 +201,34 @@ function loadMeilisearchClient(options: MeilisearchAdapterOptions<any>): Meilise
     );
   }
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { MeiliSearch } = require("meilisearch");
-    return new MeiliSearch({
-      host: options.host,
-      apiKey: options.apiKey,
-    });
+    const baseUrl =
+      typeof __filename === "string" ? __filename : import.meta.url;
+    const req = createRequire(baseUrl);
+    const mod = req("meilisearch");
+    return instantiateMeilisearch(mod, options);
+  } catch (err: any) {
+    throw new Error(
+      `Failed to load the "meilisearch" package. Please install it with:\n` +
+        `  bun add meilisearch   # or npm install meilisearch\n` +
+        `Original error: ${err?.message ?? String(err)}`,
+    );
+  }
+}
+
+/** Async lazy-loader using `import()` — works across all Node ESM/CJS versions and Bun. */
+async function loadMeilisearchClientAsync(
+  options: MeilisearchAdapterOptions<any>,
+): Promise<MeilisearchLike> {
+  if (options.client) return options.client;
+  if (!options.host) {
+    throw new Error(
+      "MeilisearchAdapter requires either a `client` instance or a `host` option.",
+    );
+  }
+  try {
+    // @ts-ignore — `meilisearch` >= 0.55 exposes types only via `exports`, which classic `moduleResolution: "node"` does not resolve
+    const mod = await import("meilisearch");
+    return instantiateMeilisearch(mod, options);
   } catch (err: any) {
     throw new Error(
       `Failed to load the "meilisearch" package. Please install it with:\n` +
@@ -236,7 +283,14 @@ export class MeilisearchAdapter<
   /** Resolved Meilisearch client instance. */
   get client(): MeilisearchLike {
     if (!this._client) {
-      this._client = loadMeilisearchClient(this.options);
+      this._client = loadMeilisearchClientSync(this.options);
+    }
+    return this._client;
+  }
+
+  private async resolveClient(): Promise<MeilisearchLike> {
+    if (!this._client) {
+      this._client = await loadMeilisearchClientAsync(this.options);
     }
     return this._client;
   }
@@ -247,7 +301,8 @@ export class MeilisearchAdapter<
 
   async targetExists(targetName: string): Promise<boolean> {
     try {
-      await this.client.getIndex(targetName);
+      const client = await this.resolveClient();
+      await client.getIndex(targetName);
       return true;
     } catch (err: any) {
       if (
@@ -280,7 +335,8 @@ export class MeilisearchAdapter<
       }
       return doc;
     });
-    const index = this.client.index(targetName);
+    const client = await this.resolveClient();
+    const index = client.index(targetName);
     await index.addDocuments(docs, { primaryKey });
   }
 
@@ -290,7 +346,8 @@ export class MeilisearchAdapter<
     ids: string[],
   ): Promise<void> {
     if (ids.length === 0) return;
-    const index = this.client.index(targetName);
+    const client = await this.resolveClient();
+    const index = client.index(targetName);
     await index.deleteDocuments(ids);
   }
 
@@ -302,9 +359,10 @@ export class MeilisearchAdapter<
     columnMap?: Record<string, string>;
   }): Promise<void> {
     const { targetName, primaryKey } = options;
+    const client = await this.resolveClient();
     const exists = await this.targetExists(targetName);
     if (!exists) {
-      await this.client.createIndex(targetName, { primaryKey });
+      await client.createIndex(targetName, { primaryKey });
     }
 
     const rawSettings = this.options.indexesSettings?.[targetName];
@@ -319,7 +377,7 @@ export class MeilisearchAdapter<
         delete (settings as any).displayedAttributes;
       }
 
-      const index = this.client.index(targetName);
+      const index = client.index(targetName);
       if (typeof index.getSettings === "function") {
         try {
           const current = await index.getSettings();
@@ -352,7 +410,8 @@ export class MeilisearchAdapter<
           error: `Meilisearch index "${targetName}" does not exist`,
         };
       }
-      const index = this.client.index(targetName);
+      const client = await this.resolveClient();
+      const index = client.index(targetName);
       const stats = await index.getStats();
       const rawInfo = typeof index.getRawInfo === "function" ? await index.getRawInfo() : {};
 
@@ -385,17 +444,18 @@ export class MeilisearchAdapter<
     error?: string;
   }> {
     try {
+      const client = await this.resolveClient();
       let isHealthy = true;
-      if (typeof this.client.isHealthy === "function") {
-        const res = await this.client.isHealthy();
+      if (typeof client.isHealthy === "function") {
+        const res = await client.isHealthy();
         isHealthy = res?.status === "available" || res === true;
-      } else if (typeof this.client.health === "function") {
-        const res = await this.client.health();
+      } else if (typeof client.health === "function") {
+        const res = await client.health();
         isHealthy = res?.status === "available" || res === true;
       }
       let version: string | undefined;
-      if (typeof this.client.getVersion === "function") {
-        const v = await this.client.getVersion();
+      if (typeof client.getVersion === "function") {
+        const v = await client.getVersion();
         version = v?.pkgVersion;
       }
       return { healthy: isHealthy, version };

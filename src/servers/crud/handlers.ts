@@ -22,7 +22,7 @@ import {
 } from "../../shared/path-template";
 import { getArrayElementType } from "../../shared/zod-compat";
 import { toQueryError, type QueryErrorContext } from "../admin/index-url";
-import { computeDeepDiff } from "./rules";
+import { computeDeepDiff, unfoldDotNotation } from "./rules";
 import type {
   ApiResponse,
   CrudHookErrorCallback,
@@ -229,7 +229,94 @@ function wrapDateSchemas(schema: z.ZodType): z.ZodType {
  * in the user schema is still accepted as-is by design — document such
  * free-form fields carefully, as their contents are persisted verbatim.
  */
-function pickSchemaFields(
+const UNSAFE_FIELD_SEGMENTS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+function isPlainInputObject(v: unknown): v is Record<string, unknown> {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  if (v instanceof Date) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === null || proto === Object.prototype;
+}
+
+export function isSystemFieldPath(path: string, systemKeys: string[]): boolean {
+  if (systemKeys.includes(path)) return true;
+  const parts = path.split(".");
+  for (let i = 1; i < parts.length; i++) {
+    if (systemKeys.includes(parts.slice(0, i).join("."))) return true;
+  }
+  return false;
+}
+
+export function isFieldPathAllowed(path: string, fields: string[]): boolean {
+  if (fields.includes(path)) return true;
+  const parts = path.split(".");
+  for (let i = 1; i < parts.length; i++) {
+    if (fields.includes(parts.slice(0, i).join("."))) return true;
+  }
+  return false;
+}
+
+function hasDescendantInFields(prefix: string, fields: string[]): boolean {
+  const p = `${prefix}.`;
+  return fields.some((f) => f.startsWith(p));
+}
+
+function subSystemKeysFor(prefix: string, systemKeys: string[]): string[] {
+  const p = `${prefix}.`;
+  const out: string[] = [];
+  for (const sk of systemKeys) {
+    if (sk.startsWith(p)) out.push(sk.slice(p.length));
+  }
+  return out;
+}
+
+function restrictFieldSchema(
+  fieldSchema: z.ZodType,
+  subFields: string[] | undefined,
+  subSystemKeys: string[],
+): z.ZodType {
+  if ((!subFields || subFields.length === 0) && subSystemKeys.length === 0) {
+    return fieldSchema;
+  }
+  const def = (fieldSchema as any)?._zod?.def ?? (fieldSchema as any)?._def;
+  const typeName = def?.typeName ?? def?.type;
+
+  if (typeName === "ZodObject" || typeName === "object") {
+    return pickSchemaFields(
+      fieldSchema as z.ZodObject<any>,
+      subFields,
+      subSystemKeys,
+    );
+  }
+  if (typeName === "ZodOptional" || typeName === "optional") {
+    const inner = def?.innerType as z.ZodType | undefined;
+    return inner
+      ? restrictFieldSchema(inner, subFields, subSystemKeys).optional()
+      : fieldSchema;
+  }
+  if (typeName === "ZodNullable" || typeName === "nullable") {
+    const inner = def?.innerType as z.ZodType | undefined;
+    return inner
+      ? restrictFieldSchema(inner, subFields, subSystemKeys).nullable()
+      : fieldSchema;
+  }
+  if (typeName === "ZodDefault" || typeName === "default") {
+    const inner = def?.innerType as z.ZodType | undefined;
+    if (!inner) return fieldSchema;
+    const dflt = def.defaultValue;
+    const next = restrictFieldSchema(inner, subFields, subSystemKeys);
+    return typeof dflt === "function"
+      ? next.default(dflt())
+      : next.default(dflt);
+  }
+  return fieldSchema;
+}
+
+export function pickSchemaFields(
   schema: z.ZodObject<any>,
   fields: string[] | undefined,
   systemKeys: string[] = [],
@@ -237,14 +324,49 @@ function pickSchemaFields(
   const shape = schema.shape;
   const picked: Record<string, z.ZodType> = {};
 
-  const source = fields && fields.length > 0 ? fields : Object.keys(shape);
-
-  for (const field of source) {
-    if (systemKeys.includes(field)) continue;
-    const topLevel = field.split(".")[0];
-    if (topLevel && shape[topLevel]) {
-      picked[topLevel] = shape[topLevel]!;
+  if (!fields || fields.length === 0) {
+    for (const key of Object.keys(shape)) {
+      if (systemKeys.includes(key)) continue;
+      const subSys = subSystemKeysFor(key, systemKeys);
+      picked[key] =
+        subSys.length > 0
+          ? restrictFieldSchema(shape[key]!, undefined, subSys)
+          : shape[key]!;
     }
+    return z.object(picked);
+  }
+
+  const directKeys = new Set<string>();
+  const subGroups = new Map<string, string[]>();
+
+  for (const field of fields) {
+    if (isSystemFieldPath(field, systemKeys)) continue;
+    const dot = field.indexOf(".");
+    if (dot === -1) {
+      directKeys.add(field);
+    } else {
+      const parent = field.slice(0, dot);
+      const child = field.slice(dot + 1);
+      if (!parent || !child || systemKeys.includes(parent)) continue;
+      if (!subGroups.has(parent)) subGroups.set(parent, []);
+      subGroups.get(parent)!.push(child);
+    }
+  }
+
+  for (const key of directKeys) {
+    if (!Object.prototype.hasOwnProperty.call(shape, key)) continue;
+    const subSys = subSystemKeysFor(key, systemKeys);
+    picked[key] =
+      subSys.length > 0
+        ? restrictFieldSchema(shape[key]!, undefined, subSys)
+        : shape[key]!;
+  }
+
+  for (const [parent, subFields] of subGroups) {
+    if (directKeys.has(parent)) continue;
+    if (!Object.prototype.hasOwnProperty.call(shape, parent)) continue;
+    const subSys = subSystemKeysFor(parent, systemKeys);
+    picked[parent] = restrictFieldSchema(shape[parent]!, subFields, subSys);
   }
 
   return z.object(picked);
@@ -278,12 +400,14 @@ function unwrapZodType(zodType: any): any {
 /** Resolve a dot-notation path (e.g. "address.city") from a Zod schema */
 function resolveFieldPathSchema(entrySchema: any, path: string): any {
   const parts = path.split(".");
+  if (parts.some((p) => !p || UNSAFE_FIELD_SEGMENTS.has(p))) {
+    return undefined;
+  }
   let cur = unwrapZodType(entrySchema);
   for (let i = 0; i < parts.length; i++) {
-    const part = parts[i];
-    if (!part) continue;
+    const part = parts[i]!;
     const shape: Record<string, any> | undefined = (cur as any)?.shape;
-    if (!shape || !shape[part]) {
+    if (!shape || !Object.prototype.hasOwnProperty.call(shape, part)) {
       return undefined;
     }
     const rawSub = shape[part];
@@ -340,9 +464,57 @@ function makeDeepPartial(s: z.ZodType): z.ZodType {
   return s;
 }
 
+function collectRestrictedSubFields(
+  currentPath: string,
+  value: unknown,
+  fields: string[],
+  systemKeys: string[],
+  partial: boolean,
+  rawDataObj: Record<string, unknown>,
+  dotEntries: Record<string, unknown>,
+): string | null {
+  if (!isPlainInputObject(value) || Object.keys(value).length === 0) {
+    return `Field '${currentPath}' is not allowed for this operation`;
+  }
+
+  for (const [subKey, subVal] of Object.entries(value)) {
+    if (UNSAFE_FIELD_SEGMENTS.has(subKey) || subKey.includes(".")) {
+      return "Invalid field name";
+    }
+    const subPath = `${currentPath}.${subKey}`;
+    if (isSystemFieldPath(subPath, systemKeys)) continue;
+
+    if (isFieldPathAllowed(subPath, fields)) {
+      if (partial) {
+        if (
+          Object.prototype.hasOwnProperty.call(rawDataObj, subPath) ||
+          Object.prototype.hasOwnProperty.call(dotEntries, subPath)
+        ) {
+          return `Conflicting field paths '${currentPath}' and '${subPath}' in update payload`;
+        }
+        dotEntries[subPath] = subVal;
+      }
+    } else if (hasDescendantInFields(subPath, fields)) {
+      const err = collectRestrictedSubFields(
+        subPath,
+        subVal,
+        fields,
+        systemKeys,
+        partial,
+        rawDataObj,
+        dotEntries,
+      );
+      if (err) return err;
+    } else {
+      return `Field '${subPath}' is not allowed for this operation`;
+    }
+  }
+  return null;
+}
+
 /**
  * Validate data against schema and return parsed result or error.
- * Supports dot-notation keys (e.g. "address.city") and deep partial nested objects.
+ * Supports dot-notation keys (e.g. "address.city") on partial updates and deep partial nested objects.
  */
 function validateData(
   schema: z.ZodObject<any>,
@@ -361,44 +533,91 @@ function validateData(
     const dataObj = data as Record<string, unknown>;
     const resultData: Record<string, unknown> = {};
     const normalEntries: Record<string, unknown> = {};
+    const dotEntries: Record<string, unknown> = {};
 
     for (const [key, value] of Object.entries(dataObj)) {
+      if (UNSAFE_FIELD_SEGMENTS.has(key)) {
+        return { success: false, error: "Invalid field name" };
+      }
+
       if (key.includes(".")) {
-        // Dot notation key (e.g. "address.city")
-        const topLevel = key.split(".")[0]!;
-        if (systemKeys.includes(key) || systemKeys.includes(topLevel)) {
-          continue;
-        }
-        if (fields && fields.length > 0) {
-          if (!fields.includes(key) && !fields.includes(topLevel)) {
-            return {
-              success: false,
-              error: `Field '${key}' is not allowed for this operation`,
-            };
-          }
-        }
-        const fieldSchema = resolveFieldPathSchema(schema, key);
-        if (!fieldSchema) {
+        const parts = key.split(".");
+        if (parts.some((p) => !p || UNSAFE_FIELD_SEGMENTS.has(p))) {
           return {
             success: false,
             error: `Field '${key}' does not exist in schema`,
           };
         }
-        const effectiveFieldSchema = partial
-          ? makeDeepPartial(fieldSchema)
-          : fieldSchema;
-        const wrappedSchema =
-          getDateHandling() === "normalize"
-            ? wrapDateSchemas(effectiveFieldSchema)
-            : effectiveFieldSchema;
-        const parsedValue = wrappedSchema.parse(value);
-        resultData[key] = parsedValue;
+        if (isSystemFieldPath(key, systemKeys)) {
+          continue;
+        }
+        if (!partial) {
+          return {
+            success: false,
+            error: `Dot-notation field '${key}' is only allowed for partial updates`,
+          };
+        }
+        dotEntries[key] = value;
       } else {
+        if (isSystemFieldPath(key, systemKeys)) {
+          continue;
+        }
+        if (
+          fields &&
+          fields.length > 0 &&
+          !fields.includes(key) &&
+          hasDescendantInFields(key, fields)
+        ) {
+          const err = collectRestrictedSubFields(
+            key,
+            value,
+            fields,
+            systemKeys,
+            partial,
+            dataObj,
+            dotEntries,
+          );
+          if (err) {
+            return { success: false, error: err };
+          }
+          if (!partial) {
+            normalEntries[key] = value;
+          }
+          continue;
+        }
         normalEntries[key] = value;
       }
     }
 
+    for (const [key, value] of Object.entries(dotEntries)) {
+      if (fields && fields.length > 0) {
+        if (!isFieldPathAllowed(key, fields)) {
+          return {
+            success: false,
+            error: `Field '${key}' is not allowed for this operation`,
+          };
+        }
+      }
+      const fieldSchema = resolveFieldPathSchema(schema, key);
+      if (!fieldSchema) {
+        return {
+          success: false,
+          error: `Field '${key}' does not exist in schema`,
+        };
+      }
+      const effectiveFieldSchema = partial
+        ? makeDeepPartial(fieldSchema)
+        : fieldSchema;
+      const wrappedSchema =
+        getDateHandling() === "normalize"
+          ? wrapDateSchemas(effectiveFieldSchema)
+          : effectiveFieldSchema;
+      const parsedValue = wrappedSchema.parse(value);
+      resultData[key] = parsedValue;
+    }
+
     if (
+      !partial ||
       Object.keys(normalEntries).length > 0 ||
       Object.keys(resultData).length === 0
     ) {
@@ -412,6 +631,23 @@ function validateData(
           : partialSchema;
       const parsedNormal = finalSchema.parse(normalEntries);
       Object.assign(resultData, parsedNormal);
+    }
+
+    // Reject conflicting ancestor / descendant paths (e.g. "baseUser" + "baseUser.role")
+    const finalKeys = Object.keys(resultData);
+    for (let i = 0; i < finalKeys.length; i++) {
+      const k1 = finalKeys[i]!;
+      const prefix = `${k1}.`;
+      for (let j = 0; j < finalKeys.length; j++) {
+        if (i === j) continue;
+        const k2 = finalKeys[j]!;
+        if (k2.startsWith(prefix)) {
+          return {
+            success: false,
+            error: `Conflicting field paths '${k1}' and '${k2}' in update payload`,
+          };
+        }
+      }
     }
 
     return { success: true, data: resultData };
@@ -1726,9 +1962,12 @@ export function createCrudHandlers(
         return sendError(c, (validation as any).error, 400);
       }
 
-      // Custom validation
+      // Custom validation (unfold dot-notation so nested Partial<T> checks run)
       if (entry.validate) {
-        const customError = await entry.validate(validation.data, "update");
+        const customError = await entry.validate(
+          unfoldDotNotation(validation.data),
+          "update",
+        );
         if (customError) {
           return sendError(c, customError, 400);
         }
@@ -2029,7 +2268,10 @@ export function createCrudHandlers(
             return sendError(c, (validation as any).error, 400);
 
           if (entry.validate) {
-            const customError = await entry.validate(validation.data, "update");
+            const customError = await entry.validate(
+              unfoldDotNotation(validation.data),
+              "update",
+            );
             if (customError) {
               return sendError(c, customError, 400);
             }

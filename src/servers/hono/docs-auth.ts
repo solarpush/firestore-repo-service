@@ -39,10 +39,10 @@ export interface FirebaseBearerAuthOptions {
    */
   getAuth: () => FirebaseBearerAuthLike;
   /**
-   * Authorization policy. Return `false` (or throw) to reject the request,
-   * any truthy value to allow. Defaults to allowing any verified token.
+   * Authorization policy. Return `false` or `null` (or throw) to reject the
+   * request, any truthy value to allow. Defaults to allowing any verified token.
    */
-  allow?: (token: DecodedBearerToken) => boolean | Promise<boolean>;
+  allow?: (token: DecodedBearerToken) => unknown | Promise<unknown>;
   /** Revoke check passed to `verifyIdToken`. Default: `false`. */
   checkRevoked?: boolean;
   /**
@@ -100,7 +100,7 @@ export function firebaseBearerAuth(
     if (allow) {
       let permitted = false;
       try {
-        permitted = await allow(decoded);
+        permitted = Boolean(await allow(decoded));
       } catch {
         permitted = false;
       }
@@ -209,11 +209,11 @@ export interface FirebaseDocsAuthOptions {
    */
   mode?: "cookie" | "both";
   /**
-   * Authorization policy. Return `false` (or throw) to reject, any truthy value
-   * to allow. Defaults to allowing any verified user. Receives the decoded
-   * ID-token / session-cookie claims.
+   * Authorization policy. Return `false` or `null` (or throw) to reject, any
+   * truthy value to allow. Defaults to allowing any verified user. Receives the
+   * decoded ID-token / session-cookie claims.
    */
-  allow?: (token: DecodedIdTokenLike) => boolean | Promise<boolean>;
+  allow?: (token: DecodedIdTokenLike) => unknown | Promise<unknown>;
   /** Providers shown on the login page. Default: `["password", "google"]`. */
   providers?: ("password" | "google")[];
   /** Login page title. Default: `"Docs sign-in"`. */

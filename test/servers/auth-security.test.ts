@@ -184,3 +184,104 @@ describe("#07 open redirect is neutralised in the login page", () => {
     expect(html).toContain("/admin/users?ob=email");
   });
 });
+
+describe("firebaseAuth allow() callback rejects both null and false", () => {
+  const validAuth = {
+    getAuth: () => ({
+      verifyIdToken: async () => ({
+        uid: "u1",
+        email: "user@example.com",
+        email_verified: true,
+        auth_time: Math.floor(Date.now() / 1000),
+      }),
+      verifySessionCookie: async () => ({
+        uid: "u1",
+        email: "user@example.com",
+        email_verified: true,
+      }),
+      createSessionCookie: async () => "minted-session-cookie",
+      revokeRefreshTokens: async () => {},
+    }),
+    apiKey: "test-key",
+    authDomain: "test.firebaseapp.com",
+  };
+
+  test("rejects with 401 when allow() returns false or null, and allows context objects or true", async () => {
+    // 1. allow() => false MUST reject with 401 (never populate user.context = false!)
+    const extFalse = firebaseAuth({
+      ...validAuth,
+      mode: "bearer",
+      allow: () => false,
+    });
+    const req1: any = {
+      method: "GET",
+      url: "/users",
+      headers: { authorization: "Bearer valid-token", host: "api.example" },
+    };
+    const res1 = makeRes();
+    let nextCalled1 = false;
+    await extFalse.middleware(req1, res1, async () => {
+      nextCalled1 = true;
+    });
+    expect(nextCalled1).toBe(false);
+    expect(res1.statusCode).toBe(401);
+    expect(req1.user).toBeUndefined();
+
+    // 2. allow() => null rejects with 401
+    const extNull = firebaseAuth({
+      ...validAuth,
+      mode: "bearer",
+      allow: () => null,
+    });
+    const req2: any = {
+      method: "GET",
+      url: "/users",
+      headers: { authorization: "Bearer valid-token", host: "api.example" },
+    };
+    const res2 = makeRes();
+    let nextCalled2 = false;
+    await extNull.middleware(req2, res2, async () => {
+      nextCalled2 = true;
+    });
+    expect(nextCalled2).toBe(false);
+    expect(res2.statusCode).toBe(401);
+
+    // 3. allow() => context object (typed as TContext without false | null) succeeds
+    const extCtx = firebaseAuth({
+      ...validAuth,
+      mode: "bearer",
+      allow: (u) => (u.email === "user@example.com" ? { role: "admin" as const } : false),
+    });
+    const req3: any = {
+      method: "GET",
+      url: "/users",
+      headers: { authorization: "Bearer valid-token", host: "api.example" },
+    };
+    const res3 = makeRes();
+    let nextCalled3 = false;
+    await extCtx.middleware(req3, res3, async () => {
+      nextCalled3 = true;
+    });
+    expect(nextCalled3).toBe(true);
+    expect(req3.user?.context).toEqual({ role: "admin" });
+
+    // 4. POST /__session also rejects with 403 when allow() returns false
+    const extCookieFalse = firebaseAuth({
+      ...validAuth,
+      mode: "cookie",
+      allow: () => false,
+    });
+    const sessionRoute = extCookieFalse.routes.find(
+      (r) => r.path === "/__session" && r.method === "POST",
+    )!;
+    const sessionReq: any = {
+      method: "POST",
+      url: "/__session",
+      headers: { host: "admin.example" },
+      body: { idToken: "valid-token" },
+    };
+    const sessionRes = makeRes();
+    await sessionRoute.handler(sessionReq, sessionRes);
+    expect(sessionRes.statusCode).toBe(403);
+  });
+});

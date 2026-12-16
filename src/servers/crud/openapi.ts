@@ -14,6 +14,11 @@ import {
   DEFAULT_HISTORY_COMMENT_HEADER,
   DEFAULT_HISTORY_REASON_HEADER,
 } from "../../shared/actor-context";
+import {
+  isFieldPathAllowed,
+  isSystemFieldPath,
+  pickSchemaFields,
+} from "./handlers";
 import type {
   CrudRepoEntry,
   CrudRepoRegistry,
@@ -1143,38 +1148,35 @@ export function generateOpenAPISpec(
     // Per-repository typed QueryRequestBody schema
     schemas[queryName] = buildTypedQueryBodySchema(entry);
 
-    // Helper: build a filtered shape (respects systemKeys + field list)
+    // Helper: build a filtered shape (respects systemKeys + field list + dot-notation on partial updates)
     const buildShape = (
       fieldList: string[] | undefined,
+      includeDotNotation: boolean,
     ): Record<string, z.ZodType> => {
-      const shape: Record<string, z.ZodType> = {};
-      const leafFields = extractLeafFields(entry.schema);
+      const baseObj = pickSchemaFields(entry.schema, fieldList, entry.systemKeys);
+      const shape: Record<string, z.ZodType> = { ...baseObj.shape };
 
-      for (const { path: fieldPath, zodSchema: fieldSchema } of leafFields) {
-        const top = fieldPath.split(".")[0]!;
-        if (
-          entry.systemKeys.includes(top) ||
-          entry.systemKeys.includes(fieldPath)
-        ) {
-          continue;
-        }
-        if (fieldList && fieldList.length > 0) {
-          if (!fieldList.includes(fieldPath) && !fieldList.includes(top)) {
+      if (includeDotNotation) {
+        const leafFields = extractLeafFields(entry.schema);
+        for (const { path: fieldPath, zodSchema: fieldSchema } of leafFields) {
+          if (!fieldPath.includes(".")) continue;
+          if (isSystemFieldPath(fieldPath, entry.systemKeys)) continue;
+          if (
+            fieldList &&
+            fieldList.length > 0 &&
+            !isFieldPathAllowed(fieldPath, fieldList)
+          ) {
             continue;
           }
-        }
-        if (fieldPath.includes(".")) {
           shape[fieldPath] = fieldSchema.optional();
-        } else {
-          shape[fieldPath] = fieldSchema;
         }
       }
       return shape;
     };
 
-    // Create schema
+    // Create schema (POST — dot-notation not accepted)
     let createSchemaName: string | null = null;
-    const createShape = buildShape(entry.createFields);
+    const createShape = buildShape(entry.createFields, false);
     if (entry.isGroup && entry.parentKeys && entry.parentKeys.length > 0) {
       const schemaShape = (entry.schema as any)?.shape ?? {};
       for (const pk of entry.parentKeys) {
@@ -1204,15 +1206,17 @@ export function generateOpenAPISpec(
       createSchemaName = createName;
     }
 
-    // Update & Patch schemas
+    // Update (PUT — full replace, no dot-notation) & Patch (PATCH / batch update — deep partial + dot-notation)
     let updateSchemaName: string | null = null;
     let patchSchemaName: string | null = null;
-    const updateShape = buildShape(entry.mutableFields);
+    const updateShape = buildShape(entry.mutableFields, false);
+    const patchShape = buildShape(entry.mutableFields, true);
     if (Object.keys(updateShape).length > 0) {
       const updateZodObj = z.object(updateShape);
       schemas[updateName] = zodToJsonSchema(updateZodObj);
       updateSchemaName = updateName;
-      schemas[patchName] = zodToJsonSchema(makeDeepPartial(updateZodObj));
+      const patchZodObj = z.object(patchShape);
+      schemas[patchName] = zodToJsonSchema(makeDeepPartial(patchZodObj));
       patchSchemaName = patchName;
     } else {
       schemas[patchName] = zodToJsonSchema(makeDeepPartial(entry.schema));

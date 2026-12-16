@@ -5,12 +5,13 @@
  */
 
 import type { RouteHandler } from "../admin/router";
-import type { FirebaseAdminAuthLike } from "./firebase-auth";
+import type { AuthUser, FirebaseAdminAuthLike, FirebaseAuthConfig } from "./firebase-auth";
 
 export const SESSION_COOKIE_DEFAULT = "__admin_session";
 
 interface SessionHandlerConfig {
   getAuth: () => FirebaseAdminAuthLike;
+  allow?: FirebaseAuthConfig<any>["allow"];
   cookieName: string;
   ttlDays: number;
   secure: boolean;
@@ -111,6 +112,27 @@ export function createSessionHandler(cfg: SessionHandlerConfig): RouteHandler {
       const auth = cfg.getAuth();
       // Verify first so we surface auth errors before minting the cookie.
       const decoded = await auth.verifyIdToken(idToken, true);
+      if (cfg.allow) {
+        const baseUser: Omit<AuthUser, "context"> = {
+          uid: decoded.uid,
+          email: typeof decoded.email === "string" ? decoded.email : null,
+          emailVerified: !!decoded.email_verified,
+          claims: decoded as Record<string, unknown>,
+        };
+        let allowedCtx: unknown = null;
+        try {
+          allowedCtx = await cfg.allow(baseUser);
+        } catch {
+          allowedCtx = null;
+        }
+        if (allowedCtx === null || allowedCtx === false) {
+          res
+            .status(403)
+            .set("Content-Type", "application/json; charset=utf-8")
+            .send(JSON.stringify({ success: false, error: "Forbidden" }));
+          return;
+        }
+      }
       // Reject very old sign-ins to encourage fresh re-auth (Google guidance: < 5 min).
       const authTimeRaw = (decoded as { auth_time?: number }).auth_time;
       const authTime =

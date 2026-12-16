@@ -121,14 +121,22 @@ type StorageNs = {
 };
 
 let storageNsCache: StorageNs | null = null;
-function loadStorageNs(): StorageNs {
+async function loadStorageNs(): Promise<StorageNs> {
   if (storageNsCache) return storageNsCache;
-  // Lazy require so the library does not pull `@google-cloud/bigquery-storage`
-  // unless this adapter is actually instantiated.
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const mod = require("@google-cloud/bigquery-storage");
-  storageNsCache = mod as StorageNs;
-  return storageNsCache;
+  // Lazy dynamic import so the library does not pull `@google-cloud/bigquery-storage`
+  // unless this adapter actually writes rows — works in Node ESM, Node CJS, and Bun.
+  try {
+    const mod: any = await import("@google-cloud/bigquery-storage");
+    const resolved = mod?.managedwriter ? mod : (mod?.default ?? mod);
+    storageNsCache = resolved as StorageNs;
+    return storageNsCache;
+  } catch (err: any) {
+    throw new Error(
+      `Failed to load "@google-cloud/bigquery-storage". Please install it alongside "@google-cloud/bigquery":\n` +
+        `  npm install @google-cloud/bigquery @google-cloud/bigquery-storage\n` +
+        `Original error: ${err?.message ?? String(err)}`,
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -719,7 +727,7 @@ export class BigQueryAdapter implements SqlAdapter {
       }
     }
 
-    const ns = loadStorageNs();
+    const ns = await loadStorageNs();
     if (!this.writerClient) {
       this.writerClient = new ns.managedwriter.WriterClient({
         projectId: this.projectId,
