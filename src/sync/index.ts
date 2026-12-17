@@ -49,15 +49,20 @@ export { SyncQueue } from "./queue";
 export type { SyncQueueOptions } from "./queue";
 export { zodSchemaToColumns, zodTypeToLogical } from "./schema-mapper";
 export { serializeDocument, serializeValue, unflattenDocument } from "./serializer";
+export type { SerializeDocumentOptions } from "./serializer";
 export { createSyncTriggers } from "./triggers";
 export { createSyncWorker, SchemaTypeMismatchError } from "./worker";
 export { BigQueryAdapter, bigqueryDialect } from "./adapters/bigquery";
-export type { BigQueryAdapterOptions } from "./adapters/bigquery";
+export type {
+  BigQueryAdapterOptions,
+  BigQueryTransformContext,
+} from "./adapters/bigquery";
 export { MeilisearchAdapter, defineMeilisearchAdapter } from "./adapters/meilisearch";
 export type {
   MeilisearchAdapterOptions,
   MeilisearchIndexSettings,
   MeilisearchLike,
+  MeilisearchTransformContext,
   TypedMeilisearchIndexesSettings,
 } from "./adapters/meilisearch";
 

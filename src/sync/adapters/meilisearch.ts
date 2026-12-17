@@ -132,6 +132,13 @@ export type TypedMeilisearchIndexesSettings<M> = {
   [K in string & keyof M]?: MeilisearchIndexSettings<ExtractRepoFieldPaths<M[K]>>;
 };
 
+export interface MeilisearchTransformContext {
+  /** Target Meilisearch index UID. */
+  targetName: string;
+  /** Primary key field name for the index. */
+  primaryKey: string;
+}
+
 export interface MeilisearchAdapterOptions<
   M extends Record<string, any> = Record<string, any>,
 > {
@@ -165,7 +172,10 @@ export interface MeilisearchAdapterOptions<
   /**
    * Optional custom document transformation before indexing in Meilisearch.
    */
-  transformDoc?: (doc: Record<string, unknown>) => Record<string, unknown>;
+  transformDoc?: (
+    doc: Record<string, unknown>,
+    context: MeilisearchTransformContext,
+  ) => Record<string, unknown>;
 }
 
 function instantiateMeilisearch(
@@ -331,7 +341,7 @@ export class MeilisearchAdapter<
     const docs = items.map((item) => {
       let doc = shouldUnflatten ? unflattenDocument(item) : item;
       if (typeof this.options.transformDoc === "function") {
-        doc = this.options.transformDoc(doc);
+        doc = this.options.transformDoc(doc, { targetName, primaryKey });
       }
       return doc;
     });

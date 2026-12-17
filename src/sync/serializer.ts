@@ -1,9 +1,94 @@
+import type { z } from "zod";
+import { getShape } from "../shared/zod-compat";
+import { shouldFlattenZodObject, unwrapSchema } from "./schema-mapper";
 import type { RepoSyncConfig } from "./types";
+
+/**
+ * Detect plain-object Firestore Timestamps (`{ _seconds, _nanoseconds }` or
+ * `{ seconds, nanoseconds }`) that lost their class prototype (e.g. after JSON
+ * round-trip or REST writes) and return epoch milliseconds.
+ */
+export function extractRawTimestampMillis(value: unknown): number | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return null;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  if (keys.length < 2 || keys.length > 3) return null;
+
+  if (
+    typeof obj["_seconds"] === "number" &&
+    typeof obj["_nanoseconds"] === "number" &&
+    Number.isFinite(obj["_seconds"]) &&
+    Number.isFinite(obj["_nanoseconds"]) &&
+    keys.every((k) => k === "_seconds" || k === "_nanoseconds" || k === "type")
+  ) {
+    return obj["_seconds"] * 1000 + Math.floor(obj["_nanoseconds"] / 1e6);
+  }
+
+  if (
+    typeof obj["seconds"] === "number" &&
+    typeof obj["nanoseconds"] === "number" &&
+    Number.isFinite(obj["seconds"]) &&
+    Number.isFinite(obj["nanoseconds"]) &&
+    keys.every((k) => k === "seconds" || k === "nanoseconds" || k === "type")
+  ) {
+    return obj["seconds"] * 1000 + Math.floor(obj["nanoseconds"] / 1e6);
+  }
+
+  return null;
+}
+
+/**
+ * Detect Firestore GeoPoint instances or plain `{ latitude, longitude }` /
+ * `{ _latitude, _longitude }` 2-key objects.
+ */
+function extractGeoPoint(
+  value: unknown,
+): { lat: number; lng: number } | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return null;
+  }
+  const obj = value as Record<string, unknown>;
+  const isGeoInstance =
+    obj.constructor?.name === "GeoPoint" ||
+    typeof obj["isEqual"] === "function";
+
+  if (
+    typeof obj["latitude"] === "number" &&
+    typeof obj["longitude"] === "number" &&
+    (isGeoInstance || Object.keys(obj).length === 2)
+  ) {
+    return { lat: obj["latitude"], lng: obj["longitude"] };
+  }
+
+  if (
+    typeof obj["_latitude"] === "number" &&
+    typeof obj["_longitude"] === "number" &&
+    (isGeoInstance || Object.keys(obj).length === 2)
+  ) {
+    return { lat: obj["_latitude"], lng: obj["_longitude"] };
+  }
+
+  return null;
+}
+
+function isNonPlainLeafObject(value: object): boolean {
+  return (
+    Array.isArray(value) ||
+    value instanceof Date ||
+    Buffer.isBuffer(value) ||
+    value instanceof Uint8Array ||
+    typeof (value as Record<string, unknown>).toDate === "function" ||
+    extractRawTimestampMillis(value) !== null ||
+    extractGeoPoint(value) !== null
+  );
+}
 
 /**
  * Convert a single Firestore value into a SQL-safe primitive or JSON-serializable value.
  *
- * Complex types (arrays, GeoPoints, binary) become JSON strings in flat mode.
+ * Complex types (arrays, GeoPoints, JSON leaf objects, binary) become JSON strings in flat mode.
  * In non-flat mode (`stringifyArrays: false`), arrays and nested objects stay structured.
  * Primitives pass through unchanged.
  */
@@ -20,10 +105,17 @@ export function serializeValue(
     typeof value === "object" &&
     typeof (value as Record<string, unknown>).toDate === "function"
   ) {
-    return ((value as { toDate(): Date }).toDate()).toISOString();
+    return (value as { toDate(): Date }).toDate().toISOString();
   }
 
   if (value instanceof Date) return value.toISOString();
+
+  // Plain-object serialized Firestore Timestamp ({ _seconds, _nanoseconds } / { seconds, nanoseconds })
+  const rawTsMs = extractRawTimestampMillis(value);
+  if (rawTsMs !== null) {
+    const d = new Date(rawTsMs);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  }
 
   if (Buffer.isBuffer(value)) return value.toString("base64");
 
@@ -31,51 +123,49 @@ export function serializeValue(
     return Buffer.from(value).toString("base64");
   }
 
-  // Firestore GeoPoint (duck-typed: has latitude & longitude)
-  if (
-    typeof value === "object" &&
-    "latitude" in (value as object) &&
-    "longitude" in (value as object)
-  ) {
-    const geo = value as { latitude: number; longitude: number };
+  // Firestore GeoPoint (instance or { latitude, longitude } / { _latitude, _longitude })
+  const geo = extractGeoPoint(value);
+  if (geo !== null) {
     if (options?.stringifyArrays === false) {
-      return { lat: geo.latitude, lng: geo.longitude };
+      return geo;
     }
-    return JSON.stringify({ lat: geo.latitude, lng: geo.longitude });
+    return JSON.stringify(geo);
   }
 
-  // Arrays
+  // Arrays — normalize nested items structurally first, then stringify once at the boundary
   if (Array.isArray(value)) {
     const mapped = value.map((item) =>
-      serializeValue(item, options, seen, depth + 1),
+      serializeValue(item, { stringifyArrays: false }, seen, depth + 1),
     );
     return options?.stringifyArrays === false ? mapped : JSON.stringify(mapped);
   }
 
-  // Plain objects (when inside nested serialization)
-  if (
-    typeof value === "object" &&
-    value !== null &&
-    options?.stringifyArrays === false
-  ) {
-    return serializeNestedObject(
+  // Plain objects reaching serializeValue (either in nested mode or a JSON-typed leaf in flat mode)
+  if (typeof value === "object" && value !== null) {
+    const normalized = serializeNestedObject(
       value as Record<string, unknown>,
       new Set(),
       {},
       seen,
       depth + 1,
     );
+    return options?.stringifyArrays === false
+      ? normalized
+      : JSON.stringify(normalized);
   }
 
   // string | number | boolean — pass through
-  // Plain objects in flat mode are handled by flattenObject in serializeDocument
   return value;
 }
 
 /**
  * Recursively flatten a nested object into a flat key-value map
- * using underscore-separated keys: `{ address: { street: "x" } }` → `{ address_street: "x" }`.
- * Arrays and non-plain-object values are serialized as leaves.
+ * using double-underscore-separated keys: `{ address: { street: "x" } }` → `{ address__street: "x" }`.
+ *
+ * When a Zod `shape` is supplied, only fields whose schema unwraps to a true
+ * nested `ZodObject` are flattened; `JSON`-mapped object fields (`z.record`,
+ * heterogeneous/discriminated `z.union`, `z.any`, `z.unknown`) stay serialized
+ * as JSON strings on their own column name so they match `zodSchemaToColumns`.
  *
  * Guards against pathological inputs that would otherwise crash the worker
  * (and trigger an infinite PubSub redelivery loop, see issue #11):
@@ -93,6 +183,7 @@ function flattenObject(
   result: Record<string, unknown>,
   seen: WeakSet<object> = new WeakSet(),
   depth = 0,
+  shape?: Record<string, z.ZodType>,
 ): void {
   if (depth > MAX_FLATTEN_DEPTH) {
     result[prefix || "_truncated"] = JSON.stringify({ __truncated: true });
@@ -108,29 +199,42 @@ function flattenObject(
     if (Object.keys(result).length >= MAX_FLATTEN_KEYS) break;
     const flatKey = prefix ? `${prefix}__${key}` : key;
 
-    if (
+    const isCandidateObject =
       value !== null &&
       value !== undefined &&
       typeof value === "object" &&
-      !Array.isArray(value) &&
-      !(value instanceof Date) &&
-      !Buffer.isBuffer(value) &&
-      !(value instanceof Uint8Array) &&
-      // Not a Firestore Timestamp
-      typeof (value as Record<string, unknown>).toDate !== "function" &&
-      // Not a GeoPoint
-      !("latitude" in (value as object) && "longitude" in (value as object))
-    ) {
-      // Plain object → recurse
-      flattenObject(
-        value as Record<string, unknown>,
-        flatKey,
-        result,
-        seen,
-        depth + 1,
-      );
+      !isNonPlainLeafObject(value);
+
+    if (isCandidateObject) {
+      if (shape) {
+        const fieldSchema = shape[key];
+        const inner = fieldSchema ? unwrapSchema(fieldSchema).inner : undefined;
+        if (inner && shouldFlattenZodObject(inner)) {
+          flattenObject(
+            value as Record<string, unknown>,
+            flatKey,
+            result,
+            seen,
+            depth + 1,
+            getShape(inner),
+          );
+        } else {
+          // Schema declares this field as a JSON leaf (e.g. z.record, z.union, z.any)
+          // or it is an undeclared extra object field — keep as a single JSON leaf.
+          result[flatKey] = serializeValue(value, undefined, seen, depth + 1);
+        }
+      } else {
+        // No schema provided → legacy structural flattening
+        flattenObject(
+          value as Record<string, unknown>,
+          flatKey,
+          result,
+          seen,
+          depth + 1,
+        );
+      }
     } else {
-      result[flatKey] = serializeValue(value);
+      result[flatKey] = serializeValue(value, undefined, seen, depth + 1);
     }
   }
 
@@ -167,12 +271,7 @@ function serializeNestedObject(
       value !== null &&
       value !== undefined &&
       typeof value === "object" &&
-      !Array.isArray(value) &&
-      !(value instanceof Date) &&
-      !Buffer.isBuffer(value) &&
-      !(value instanceof Uint8Array) &&
-      typeof (value as Record<string, unknown>).toDate !== "function" &&
-      !("latitude" in (value as object) && "longitude" in (value as object))
+      !isNonPlainLeafObject(value)
     ) {
       result[mappedKey] = serializeNestedObject(
         value as Record<string, unknown>,
@@ -197,7 +296,7 @@ function serializeNestedObject(
 
 /**
  * Reconstructs nested objects from flat double-underscore keys (`address__city` → `address.city`)
- * and parses JSON-stringified arrays back into native arrays.
+ * and parses JSON-stringified arrays/objects back into native structures.
  */
 export function unflattenDocument(
   doc: Record<string, unknown>,
@@ -246,12 +345,26 @@ export function unflattenDocument(
   return result;
 }
 
+export type SerializeDocumentOptions = Pick<
+  RepoSyncConfig,
+  "exclude" | "columnMap" | "flat" | "transformDoc"
+> & {
+  /**
+   * Optional repository Zod schema. When provided in `flat` mode, only fields
+   * declared as nested `ZodObject`s are flattened into `parent__child` columns,
+   * while `JSON`-mapped fields (`z.record`, `z.discriminatedUnion`, mixed unions,
+   * `z.any` / `z.unknown`) remain serialized as JSON on their column name.
+   */
+  schema?: z.ZodObject<any>;
+};
+
 /**
  * Serialize a full Firestore document.
  *
  * When `flat` is `true` (default):
- * Nested objects are flattened into underscore-separated column names
- * (e.g. `address.street` → `address_street`). Arrays become JSON strings.
+ * Nested objects are flattened into double-underscore-separated column names
+ * (e.g. `address.street` → `address__street`). Arrays and JSON-mapped objects
+ * become JSON strings.
  *
  * When `flat` is `false`:
  * Nested objects and native arrays are preserved with leaf types normalized
@@ -261,10 +374,7 @@ export function unflattenDocument(
  */
 export function serializeDocument(
   doc: Record<string, unknown>,
-  options?: Pick<
-    RepoSyncConfig,
-    "exclude" | "columnMap" | "flat" | "transformDoc"
-  >,
+  options?: SerializeDocumentOptions,
 ): Record<string, unknown> {
   const isFlat = options?.flat !== false;
   let result: Record<string, unknown>;
@@ -289,15 +399,17 @@ export function serializeDocument(
       if (dropped) sourceDoc = filtered;
     }
 
+    const rootShape = options?.schema ? getShape(options.schema) : undefined;
+
     // First flatten the document
     const flat: Record<string, unknown> = {};
-    flattenObject(sourceDoc, "", flat);
+    flattenObject(sourceDoc, "", flat, new WeakSet(), 0, rootShape);
 
     // Then apply excludes and column renames
     result = {};
     for (const [flatKey, value] of Object.entries(flat)) {
       if (exclude.has(flatKey)) continue;
-      // Also check top-level prefix for excludes (e.g. exclude "address" removes all address_* cols)
+      // Also check top-level prefix for excludes (e.g. exclude "address" removes all address__* cols)
       const topLevel = flatKey.split("__")[0]!;
       if (topLevel !== flatKey && exclude.has(topLevel)) continue;
       const column =

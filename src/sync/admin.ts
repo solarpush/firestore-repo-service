@@ -773,6 +773,7 @@ export function createadminsyncServer(
                 const data = doc.data() as Record<string, unknown>;
                 docId = String(data?.[info.documentKey] ?? doc.id);
                 const serialized = serializeDocument(data, {
+                  schema: info.schema ?? undefined,
                   exclude: effectiveExclude,
                   columnMap: info.repoCfg?.columnMap,
                   flat: info.repoCfg?.flat,

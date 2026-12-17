@@ -8,6 +8,7 @@
  */
 
 import { z } from "zod";
+import { getHistoryShadowKey } from "../history/inject";
 import { SchemaTypeMismatchError } from "./adapters/bigquery";
 import { SYNC_VERSION_COLUMN } from "./constants";
 import { SyncQueue } from "./queue";
@@ -209,16 +210,29 @@ export function createSyncWorker<M extends Record<string, any>>(
   // Message handler (works with or without Cloud Functions wrapper)
   async function handleMessage(syncEvent: SyncEvent): Promise<void> {
     const { repoName } = syncEvent;
-    const repo = (repoMapping as Record<string, any>)[repoName];
+    const rawMapping: Record<string, any> | undefined = (repoMapping as any)
+      ?.rawMapping;
+    const rawCfg = rawMapping?.[repoName];
+    const repo = rawCfg ?? (repoMapping as Record<string, any>)[repoName];
     if (!repo) {
       console.warn(`[SyncWorker] Unknown repo "${repoName}", skipping event`);
       return;
     }
 
-    const documentKey: string =
-      (repo as any)._systemKeys?.[0] ?? (repo as any).documentKey ?? "docId";
+    const documentKey: string = rawCfg
+      ? (rawCfg.documentKey ?? "docId")
+      : ((repo as any)._systemKeys?.[0] ?? (repo as any).documentKey ?? "docId");
+
+    const historyShadowKey: string | null = rawCfg
+      ? getHistoryShadowKey(rawCfg.history)
+      : typeof (repo as any)._historyShadowKey === "string"
+        ? (repo as any)._historyShadowKey
+        : getHistoryShadowKey((repo as any)._historyConfig);
 
     const repoCfg = repoConfigs[repoName];
+    const effectiveExclude = historyShadowKey
+      ? Array.from(new Set([...(repoCfg?.exclude ?? []), historyShadowKey]))
+      : repoCfg?.exclude;
     const columnMap = repoCfg?.columnMap as Record<string, string> | undefined;
     const primaryKey = columnMap?.[documentKey] ?? documentKey;
 
@@ -239,7 +253,7 @@ export function createSyncWorker<M extends Record<string, any>>(
             schema,
             tableName,
             primaryKey,
-            repoCfg?.exclude,
+            effectiveExclude,
             columnMap,
           );
         }

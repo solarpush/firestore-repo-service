@@ -135,6 +135,63 @@ export function getEffectInnerType(schema: z.ZodType): z.ZodType | undefined {
 }
 
 /**
+ * Get both `in` and `out` endpoints of a `ZodPipe` (Zod 4 `.transform()`,
+ * `z.preprocess()`, `.pipe()`) or `ZodEffects` / `ZodPipeline` (Zod 3).
+ */
+export function getPipeEndpoints(schema: z.ZodType): {
+  in?: z.ZodType;
+  out?: z.ZodType;
+} {
+  const s = schema as any;
+
+  // Zod 4: _zod.def.in / _zod.def.out
+  if (s._zod?.def?.in || s._zod?.def?.out) {
+    return {
+      in: s._zod.def.in as z.ZodType | undefined,
+      out: s._zod.def.out as z.ZodType | undefined,
+    };
+  }
+
+  // Zod 3: ZodPipeline (_def.in / _def.out)
+  if (s._def?.in || s._def?.out) {
+    return {
+      in: s._def.in as z.ZodType | undefined,
+      out: s._def.out as z.ZodType | undefined,
+    };
+  }
+
+  // Zod 3: ZodEffects (_def.schema + _def.effect.type)
+  if (s._def?.schema) {
+    if (s._def.effect?.type === "preprocess") {
+      return { out: s._def.schema as z.ZodType };
+    }
+    return { in: s._def.schema as z.ZodType };
+  }
+
+  return {};
+}
+
+/**
+ * Detect whether a `ZodCustom` schema is specifically `z.instanceof(Date)`.
+ * Only probes functions whose source uses `instanceof` to avoid invoking
+ * arbitrary user refinement callbacks.
+ */
+export function isDateInstanceCustom(schema: z.ZodType): boolean {
+  if (getTypeName(schema) !== "ZodCustom") return false;
+  const s = schema as any;
+  const fn: unknown = s._zod?.def?.fn;
+  if (typeof fn !== "function") return false;
+  try {
+    if (!Function.prototype.toString.call(fn).includes("instanceof")) {
+      return false;
+    }
+    return Boolean(fn(new Date(0))) && !fn({});
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Get the **element schema** from a `ZodArray`.
  * Returns `undefined` for non-array schemas.
  */
@@ -260,6 +317,22 @@ export function getLiteralValue(schema: z.ZodType): unknown {
 
   // Zod 3: `_def.value`
   return s._def?.value;
+}
+
+/**
+ * Get all literal values of a ZodLiteral schema (Zod 4 supports multi-value
+ * literals like `z.literal(["a", "b"])`).
+ */
+export function getLiteralValues(schema: z.ZodType): unknown[] {
+  const s = schema as any;
+
+  // Zod 4: `_zod.def.values`
+  if (Array.isArray(s._zod?.def?.values)) return s._zod.def.values;
+
+  // Zod 3: `_def.value`
+  if (s._def && "value" in s._def) return [s._def.value];
+
+  return [];
 }
 
 /**

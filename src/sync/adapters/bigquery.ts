@@ -44,6 +44,7 @@ import type { BigQuery } from "@google-cloud/bigquery";
 import type { z } from "zod";
 import { SYNC_VERSION_COLUMN } from "../constants";
 import { zodSchemaToColumns } from "../schema-mapper";
+import { serializeValue, unflattenDocument } from "../serializer";
 import type {
   LogicalType,
   RepoSyncConfig,
@@ -220,6 +221,13 @@ export interface BigQueryLike {
   query(options: { query: string; params?: unknown[] } | string): Promise<any>;
 }
 
+export interface BigQueryTransformContext {
+  /** Target BigQuery table name. */
+  tableName: string;
+  /** Primary key column name for the table (empty string if unknown on raw insertRows). */
+  primaryKey: string;
+}
+
 export interface BigQueryAdapterOptions {
   /** GCP project id that owns the dataset. */
   projectId: string;
@@ -274,6 +282,20 @@ export interface BigQueryAdapterOptions {
    * @default "INTERVAL 15 MINUTE"
    */
   maxStaleness?: string | null;
+  /**
+   * Optional per-adapter row transformation hook invoked right before
+   * BigQuery Storage Write normalization (`normalizeRow`) on `insertRows` and
+   * `upsertRows`.
+   *
+   * Lets you reshape, enrich, or coerce fields specifically for BigQuery
+   * without affecting Pub/Sub payloads or sibling adapters (e.g. Meilisearch).
+   * Returned values can use native JS types (`Date`, Firestore `Timestamp`,
+   * plain objects/arrays for `JSON` columns, `bigint`, etc.).
+   */
+  transformDoc?: (
+    row: Record<string, unknown>,
+    context: BigQueryTransformContext,
+  ) => Record<string, unknown>;
 }
 
 export class SchemaTypeMismatchError extends Error {
@@ -306,11 +328,21 @@ export class BigQueryAdapter implements SqlAdapter {
   private readonly projectId: string;
   private readonly datasetId: string;
   private readonly maxStaleness: string | null;
+  private readonly transformDoc?: (
+    row: Record<string, unknown>,
+    context: BigQueryTransformContext,
+  ) => Record<string, unknown>;
   private writerClient: any;
-  /** Cache of `{ writer, primaryKey }` per table name. */
+  /** Cache of `{ writer, primaryKey, timestampColumns, jsonColumns, knownColumns }` per table name. */
   private readonly writers = new Map<
     string,
-    { writer: any; primaryKey: string; timestampColumns?: Set<string> }
+    {
+      writer: any;
+      primaryKey: string;
+      timestampColumns?: Set<string>;
+      jsonColumns?: Set<string>;
+      knownColumns?: Set<string>;
+    }
   >();
 
   constructor(options: BigQueryAdapterOptions) {
@@ -321,6 +353,7 @@ export class BigQueryAdapter implements SqlAdapter {
       options.maxStaleness === undefined
         ? "INTERVAL 15 MINUTE"
         : options.maxStaleness;
+    this.transformDoc = options.transformDoc;
     this.writerClient = options.writerClient;
   }
 
@@ -557,14 +590,36 @@ export class BigQueryAdapter implements SqlAdapter {
     // Plain inserts have no PK matching, but in CDC mode every row needs a
     // _CHANGE_TYPE. We treat them as UPSERT.
     const writer = await this.getOrCreateWriter(tableName);
-    const timestampColumns = this.writers.get(tableName)?.timestampColumns;
-    const cdc = rows.map((row) => ({
-      ...this.normalizeRow(row, timestampColumns),
-      _CHANGE_TYPE: "UPSERT",
-      _CHANGE_SEQUENCE_NUMBER: formatChangeSequenceNumber(
-        row[SYNC_VERSION_COLUMN],
-      ),
-    }));
+    const meta = this.writers.get(tableName);
+    const resolvedPk = meta?.primaryKey ?? "";
+    const cdc = rows.map((row) => {
+      const syncVersion = row[SYNC_VERSION_COLUMN];
+      let targetRow = row;
+      if (typeof this.transformDoc === "function") {
+        targetRow = this.transformDoc(row, {
+          tableName,
+          primaryKey: resolvedPk,
+        });
+        if (
+          syncVersion !== undefined &&
+          !(SYNC_VERSION_COLUMN in targetRow)
+        ) {
+          targetRow = { ...targetRow, [SYNC_VERSION_COLUMN]: syncVersion };
+        }
+      }
+      return {
+        ...this.normalizeRow(
+          targetRow,
+          meta?.timestampColumns,
+          meta?.jsonColumns,
+          meta?.knownColumns,
+        ),
+        _CHANGE_TYPE: "UPSERT",
+        _CHANGE_SEQUENCE_NUMBER: formatChangeSequenceNumber(
+          targetRow[SYNC_VERSION_COLUMN] ?? syncVersion,
+        ),
+      };
+    });
     await this.appendWithRetry(tableName, writer, cdc);
   }
 
@@ -575,14 +630,32 @@ export class BigQueryAdapter implements SqlAdapter {
   ): Promise<void> {
     if (rows.length === 0) return;
     const writer = await this.getOrCreateWriter(tableName, primaryKey);
-    const timestampColumns = this.writers.get(tableName)?.timestampColumns;
-    const cdc = rows.map((row) => ({
-      ...this.normalizeRow(row, timestampColumns),
-      _CHANGE_TYPE: "UPSERT",
-      _CHANGE_SEQUENCE_NUMBER: formatChangeSequenceNumber(
-        row[SYNC_VERSION_COLUMN],
-      ),
-    }));
+    const meta = this.writers.get(tableName);
+    const cdc = rows.map((row) => {
+      const syncVersion = row[SYNC_VERSION_COLUMN];
+      let targetRow = row;
+      if (typeof this.transformDoc === "function") {
+        targetRow = this.transformDoc(row, { tableName, primaryKey });
+        if (
+          syncVersion !== undefined &&
+          !(SYNC_VERSION_COLUMN in targetRow)
+        ) {
+          targetRow = { ...targetRow, [SYNC_VERSION_COLUMN]: syncVersion };
+        }
+      }
+      return {
+        ...this.normalizeRow(
+          targetRow,
+          meta?.timestampColumns,
+          meta?.jsonColumns,
+          meta?.knownColumns,
+        ),
+        _CHANGE_TYPE: "UPSERT",
+        _CHANGE_SEQUENCE_NUMBER: formatChangeSequenceNumber(
+          targetRow[SYNC_VERSION_COLUMN] ?? syncVersion,
+        ),
+      };
+    });
     await this.appendWithRetry(tableName, writer, cdc);
   }
 
@@ -623,6 +696,9 @@ export class BigQueryAdapter implements SqlAdapter {
   private static readonly ISO_TIMESTAMP_RE =
     /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/;
 
+  /** Numeric epoch-milliseconds string pattern */
+  private static readonly NUMERIC_STRING_RE = /^-?\d+(?:\.\d+)?$/;
+
   /**
    * Convert a Date or epoch-millis number into the epoch-microseconds string
    * required by the Storage Write API for TIMESTAMP columns.
@@ -636,32 +712,209 @@ export class BigQueryAdapter implements SqlAdapter {
     return (BigInt(ms) * 1000n).toString();
   }
 
+  /**
+   * Coerce any Firestore/JS timestamp representation accepted by
+   * `ZodFirestoreTimestamp` (Date, Firestore Timestamp, `{ _seconds, _nanoseconds }`,
+   * `{ seconds, nanoseconds }`, ISO string, epoch-ms number, numeric epoch-ms string)
+   * into an epoch-microseconds string for Storage Write `TIMESTAMP` columns.
+   *
+   * Returns `null` when the value cannot be interpreted as a valid timestamp.
+   */
+  private static coerceTimestampValue(
+    value: unknown,
+    isKnownTimestampColumn: boolean,
+  ): string | null {
+    if (value instanceof Date) {
+      return Number.isNaN(value.getTime())
+        ? null
+        : BigQueryAdapter.toEpochMicros(value);
+    }
+
+    if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+      const obj = value as Record<string, unknown>;
+      // Exact microsecond extraction from { seconds, nanoseconds } or { _seconds, _nanoseconds }
+      const sec =
+        typeof obj["seconds"] === "number"
+          ? obj["seconds"]
+          : typeof obj["_seconds"] === "number"
+            ? obj["_seconds"]
+            : null;
+      const nsec =
+        typeof obj["nanoseconds"] === "number"
+          ? obj["nanoseconds"]
+          : typeof obj["_nanoseconds"] === "number"
+            ? obj["_nanoseconds"]
+            : null;
+      if (
+        sec !== null &&
+        nsec !== null &&
+        Number.isFinite(sec) &&
+        Number.isFinite(nsec)
+      ) {
+        const micros =
+          BigInt(Math.trunc(sec)) * 1_000_000n +
+          BigInt(Math.floor(nsec / 1_000));
+        return micros.toString();
+      }
+
+      if (typeof obj["toDate"] === "function") {
+        const d = (obj as { toDate(): Date }).toDate();
+        if (d instanceof Date && !Number.isNaN(d.getTime())) {
+          return BigQueryAdapter.toEpochMicros(d);
+        }
+      }
+      return null;
+    }
+
+    if (typeof value === "number" && isKnownTimestampColumn) {
+      if (!Number.isFinite(value)) return null;
+      return (BigInt(Math.trunc(value)) * 1000n).toString();
+    }
+
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (!trimmed) return null;
+      if (
+        isKnownTimestampColumn &&
+        BigQueryAdapter.NUMERIC_STRING_RE.test(trimmed)
+      ) {
+        const num = Number(trimmed);
+        if (Number.isFinite(num)) {
+          return (BigInt(Math.trunc(num)) * 1000n).toString();
+        }
+      }
+      const d = new Date(trimmed);
+      if (!Number.isNaN(d.getTime())) {
+        return BigQueryAdapter.toEpochMicros(d);
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Encode any runtime value into a valid RFC 8259 JSON text string for a
+   * BigQuery `JSON` column in Storage Write API.
+   */
+  private static normalizeJsonColumnValue(value: unknown): string | null {
+    if (value === null || value === undefined) return null;
+
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (
+        (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+        (trimmed.startsWith("[") && trimmed.endsWith("]"))
+      ) {
+        try {
+          JSON.parse(trimmed);
+          return value;
+        } catch {
+          // Not pre-serialized JSON — fall through and encode as JSON string literal
+        }
+      }
+      return JSON.stringify(value);
+    }
+
+    if (typeof value === "boolean") {
+      return value ? "true" : "false";
+    }
+
+    if (typeof value === "number") {
+      return Number.isFinite(value) ? JSON.stringify(value) : null;
+    }
+
+    if (typeof value === "bigint") {
+      return value.toString();
+    }
+
+    // Object / Array / Date / Timestamp / GeoPoint → normalize nested leaves then stringify
+    const normalized = serializeValue(value, { stringifyArrays: false });
+    return normalized === null ? null : JSON.stringify(normalized);
+  }
+
   /** Convert JS values into shapes accepted by JSONWriter. */
   private normalizeRow(
     row: Record<string, unknown>,
     timestampColumns?: Set<string>,
+    jsonColumns?: Set<string>,
+    knownColumns?: Set<string>,
   ): Record<string, unknown> {
+    let sourceRow = row;
+
+    // Safety net: if a JSON column was previously flattened without a schema
+    // into `col__subkey` entries, reassemble those subkeys under `col`.
+    if (jsonColumns && jsonColumns.size > 0) {
+      let needsReassembly = false;
+      for (const k of Object.keys(row)) {
+        const sepIdx = k.indexOf("__");
+        if (sepIdx > 0) {
+          const rootCol = k.slice(0, sepIdx);
+          if (jsonColumns.has(rootCol) && row[rootCol] === undefined) {
+            needsReassembly = true;
+            break;
+          }
+        }
+      }
+
+      if (needsReassembly) {
+        const subset: Record<string, unknown> = {};
+        const passthrough: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(row)) {
+          const sepIdx = k.indexOf("__");
+          const rootCol = sepIdx > 0 ? k.slice(0, sepIdx) : "";
+          if (rootCol && jsonColumns.has(rootCol) && row[rootCol] === undefined) {
+            subset[k] = v;
+          } else {
+            passthrough[k] = v;
+          }
+        }
+        const reassembled = unflattenDocument(subset);
+        sourceRow = { ...passthrough, ...reassembled };
+      }
+    }
+
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(row)) {
+    for (const [k, v] of Object.entries(sourceRow)) {
       if (v === undefined) continue;
+      // Drop legacy / out-of-schema fields not present in the BigQuery table so
+      // stale V1 Firestore keys never pollute or break Storage Write batches.
+      if (knownColumns && !knownColumns.has(k)) continue;
+      if (v === null) {
+        out[k] = null;
+        continue;
+      }
+
+      const isTimestampCol = Boolean(timestampColumns?.has(k));
+      const isJsonCol = Boolean(jsonColumns?.has(k));
+
+      if (isJsonCol) {
+        out[k] = BigQueryAdapter.normalizeJsonColumnValue(v);
+        continue;
+      }
+
+      if (isTimestampCol) {
+        const micros = BigQueryAdapter.coerceTimestampValue(v, true);
+        out[k] = micros ?? v;
+        continue;
+      }
+
       if (v instanceof Date) {
-        // TIMESTAMP column → int64 epoch micros (as string to preserve precision)
+        // TIMESTAMP column (when metadata wasn't preloaded) → int64 epoch micros
         out[k] = BigQueryAdapter.toEpochMicros(v);
       } else if (
         typeof v === "string" &&
         this.shouldCoerceTimestamp(k, v, timestampColumns)
       ) {
-        // ISO timestamp produced upstream by `serializeDocument` (Firestore
-        // Timestamp → ISO string) — convert to epoch micros for protobuf.
-        const d = new Date(v);
-        if (!Number.isNaN(d.getTime())) {
-          out[k] = BigQueryAdapter.toEpochMicros(d);
-        } else {
-          out[k] = v;
-        }
-      } else if (typeof v === "object" && v !== null) {
-        // JSON columns: serialise nested objects/arrays
-        out[k] = JSON.stringify(v);
+        // Fallback ISO heuristic only when column metadata is unavailable
+        const micros = BigQueryAdapter.coerceTimestampValue(v, false);
+        out[k] = micros ?? v;
+      } else if (typeof v === "object") {
+        // Timestamp / GeoPoint / nested objects & arrays
+        const normalized = serializeValue(v, { stringifyArrays: false });
+        out[k] =
+          typeof normalized === "string"
+            ? normalized
+            : JSON.stringify(normalized);
       } else if (typeof v === "bigint") {
         out[k] = v.toString();
       } else {
@@ -766,6 +1019,19 @@ export class BigQueryAdapter implements SqlAdapter {
         .map((f) => f.name),
     );
 
+    const jsonColumns = new Set<string>(
+      (bqSchema.fields as Array<{ name: string; type?: string }>)
+        .filter((f) => String(f.type ?? "").toUpperCase() === "JSON")
+        .map((f) => f.name),
+    );
+
+    const knownColumns =
+      bqSchema.fields.length > 0
+        ? new Set<string>(
+            (bqSchema.fields as Array<{ name: string }>).map((f) => f.name),
+          )
+        : undefined;
+
     const destinationTable = `projects/${this.projectId}/datasets/${this.datasetId}/tables/${tableName}`;
     // Pass `DefaultStream` as `streamId` (not `streamType`): the `_default`
     // stream is implicit on every table, so the client must short-circuit to
@@ -786,6 +1052,8 @@ export class BigQueryAdapter implements SqlAdapter {
       writer,
       primaryKey: primaryKey ?? "",
       timestampColumns,
+      jsonColumns,
+      knownColumns,
     });
     return writer;
   }

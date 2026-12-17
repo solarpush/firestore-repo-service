@@ -1,28 +1,175 @@
 import { z } from "zod";
 import {
-  getTypeName,
   getInnerType,
+  getLiteralValues,
+  getPipeEndpoints,
   getShape,
+  getTypeName,
+  getUnionOptions,
+  isDateInstanceCustom,
 } from "../shared/zod-compat";
 import { SYNC_VERSION_COLUMN } from "./constants";
-import type { SqlColumn, SqlDialect, LogicalType } from "./types";
+import type { LogicalType, SqlColumn, SqlDialect } from "./types";
 
-const WRAPPER_TYPES = new Set(["ZodOptional", "ZodNullable", "ZodDefault"]);
+const WRAPPER_TYPES = new Set([
+  "ZodOptional",
+  "ZodNullable",
+  "ZodDefault",
+  "ZodReadonly",
+  "ZodCatch",
+  "ZodBranded",
+]);
 
-function unwrap(schema: z.ZodType): { inner: z.ZodType; nullable: boolean } {
+const PIPE_TYPES = new Set(["ZodPipe", "ZodEffects", "ZodPipeline"]);
+const UNION_TYPES = new Set(["ZodUnion", "ZodDiscriminatedUnion"]);
+const NULLISH_TYPES = new Set(["ZodNull", "ZodUndefined"]);
+
+/**
+ * Unwrap optional/nullable/default/readonly/catch wrappers, transparent
+ * pipes/transforms, and single-branch nullable unions (e.g.
+ * `z.union([z.object({...}), z.null()])`).
+ */
+export function unwrapSchema(
+  schema: z.ZodType,
+  maxDepth = 16,
+): { inner: z.ZodType; nullable: boolean } {
   let current = schema;
   let nullable = false;
+  let depth = 0;
 
-  for (;;) {
+  while (current && depth <= maxDepth) {
+    depth++;
     const name = getTypeName(current);
-    if (!WRAPPER_TYPES.has(name)) break;
-    if (name === "ZodOptional" || name === "ZodNullable") nullable = true;
-    const inner = getInnerType(current);
-    if (!inner) break;
-    current = inner;
+
+    if (WRAPPER_TYPES.has(name)) {
+      if (name === "ZodOptional" || name === "ZodNullable") nullable = true;
+      const inner = getInnerType(current);
+      if (!inner) break;
+      current = inner;
+      continue;
+    }
+
+    if (PIPE_TYPES.has(name)) {
+      const { in: pipeIn, out: pipeOut } = getPipeEndpoints(current);
+      const next =
+        pipeOut && getTypeName(pipeOut) !== "ZodTransform" ? pipeOut : pipeIn;
+      if (!next) break;
+      current = next;
+      continue;
+    }
+
+    if (UNION_TYPES.has(name) && depth < maxDepth) {
+      const rawOptions = getUnionOptions(current);
+      if (rawOptions.length > 0) {
+        const unwrappedOpts = rawOptions.map((opt) =>
+          unwrapSchema(opt, maxDepth - depth),
+        );
+        const nonNullish = unwrappedOpts.filter(
+          (u) => !NULLISH_TYPES.has(getTypeName(u.inner)),
+        );
+        const hasNullish =
+          nonNullish.length < unwrappedOpts.length ||
+          nonNullish.some((u) => u.nullable);
+
+        if (hasNullish) nullable = true;
+
+        // Single non-nullish branch (e.g. `z.union([z.object({...}), z.null()])`):
+        // unwrap to that branch so nested objects continue to flatten cleanly.
+        if (nonNullish.length === 1) {
+          current = nonNullish[0]!.inner;
+          continue;
+        }
+      }
+      break;
+    }
+
+    break;
   }
 
   return { inner: current, nullable };
+}
+
+/**
+ * Structural check for a Firestore Timestamp plain-object Zod schema
+ * (`{ seconds, nanoseconds }` or `{ _seconds, _nanoseconds }`), without any
+ * dependency on `@asteasolutions/zod-to-openapi` or `firebase-admin`.
+ */
+export function isFirestoreTimestampObject(schema: z.ZodType): boolean {
+  if (getTypeName(schema) !== "ZodObject") return false;
+  const keys = Object.keys(getShape(schema));
+  return (
+    (keys.includes("seconds") && keys.includes("nanoseconds")) ||
+    (keys.includes("_seconds") && keys.includes("_nanoseconds"))
+  );
+}
+
+/**
+ * Structural check for a 2-field Firestore GeoPoint plain-object Zod schema
+ * (`{ latitude, longitude }` or `{ _latitude, _longitude }`), matching the
+ * leaf GeoPoint serialization in `serializer.ts`.
+ */
+export function isGeoPointObject(schema: z.ZodType): boolean {
+  if (getTypeName(schema) !== "ZodObject") return false;
+  const keys = Object.keys(getShape(schema));
+  if (keys.length !== 2) return false;
+  return (
+    (keys.includes("latitude") && keys.includes("longitude")) ||
+    (keys.includes("_latitude") && keys.includes("_longitude"))
+  );
+}
+
+/**
+ * Whether a ZodObject represents a structured sub-record that should be
+ * flattened into `parent__child` columns (as opposed to a Timestamp or GeoPoint
+ * leaf value).
+ */
+export function shouldFlattenZodObject(schema: z.ZodType): boolean {
+  return (
+    getTypeName(schema) === "ZodObject" &&
+    !isFirestoreTimestampObject(schema) &&
+    !isGeoPointObject(schema)
+  );
+}
+
+const TIMESTAMP_UNION_COMPAT_TYPES = new Set([
+  "ZodDate",
+  "ZodCustom",
+  "ZodAny",
+  "ZodString",
+  "ZodNumber",
+]);
+
+function isFirestoreTimestampUnion(options: z.ZodType[]): boolean {
+  if (
+    options.some((opt) => {
+      const { inner } = unwrapSchema(opt);
+      return isFirestoreTimestampObject(inner);
+    })
+  ) {
+    return true;
+  }
+
+  // Also match unions like `z.union([z.instanceof(Timestamp), z.date()])`
+  // or `z.union([z.custom<Timestamp>(), z.instanceof(Date)])` that carry a Date
+  // branch alongside custom/primitive timestamp representations.
+  const hasDateBranch = options.some((opt) => {
+    const { inner } = unwrapSchema(opt);
+    return getTypeName(inner) === "ZodDate" || isDateInstanceCustom(inner);
+  });
+  if (
+    hasDateBranch &&
+    options.every((opt) => {
+      const { inner } = unwrapSchema(opt);
+      return (
+        TIMESTAMP_UNION_COMPAT_TYPES.has(getTypeName(inner)) ||
+        isFirestoreTimestampObject(inner)
+      );
+    })
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 const LOGICAL_MAP: Record<string, LogicalType> = {
@@ -33,12 +180,62 @@ const LOGICAL_MAP: Record<string, LogicalType> = {
   ZodDate: "timestamp",
   ZodEnum: "string",
   ZodNativeEnum: "string",
-  ZodLiteral: "string",
 };
 
+function resolveLogical(schema: z.ZodType, depth = 0): LogicalType {
+  if (!schema || depth > 8) return "json";
+  const { inner } = unwrapSchema(schema);
+  const typeName = getTypeName(inner);
+
+  if (LOGICAL_MAP[typeName]) return LOGICAL_MAP[typeName];
+
+  if (typeName === "ZodLiteral") {
+    const defined = getLiteralValues(inner).filter(
+      (v) => v !== null && v !== undefined,
+    );
+    if (defined.length > 0) {
+      if (defined.every((v) => typeof v === "number")) return "number";
+      if (defined.every((v) => typeof v === "bigint")) return "bigint";
+      if (defined.every((v) => typeof v === "boolean")) return "boolean";
+    }
+    return "string";
+  }
+
+  if (typeName === "ZodCustom" && isDateInstanceCustom(inner)) {
+    return "timestamp";
+  }
+
+  if (typeName === "ZodObject") {
+    if (isFirestoreTimestampObject(inner)) return "timestamp";
+    return "json";
+  }
+
+  if (PIPE_TYPES.has(typeName)) {
+    const { in: pipeIn, out: pipeOut } = getPipeEndpoints(inner);
+    if (pipeOut && getTypeName(pipeOut) !== "ZodTransform") {
+      return resolveLogical(pipeOut, depth + 1);
+    }
+    if (pipeIn) return resolveLogical(pipeIn, depth + 1);
+  }
+
+  if (UNION_TYPES.has(typeName)) {
+    const opts = getUnionOptions(inner)
+      .map((o) => unwrapSchema(o).inner)
+      .filter((o) => !NULLISH_TYPES.has(getTypeName(o)));
+    if (opts.length > 0) {
+      if (isFirestoreTimestampUnion(opts)) return "timestamp";
+      const memberTypes = new Set(
+        opts.map((o) => resolveLogical(o, depth + 1)),
+      );
+      if (memberTypes.size === 1) return [...memberTypes][0]!;
+    }
+  }
+
+  return "json";
+}
+
 export function zodTypeToLogical(schema: z.ZodType): LogicalType {
-  const { inner } = unwrap(schema);
-  return LOGICAL_MAP[getTypeName(inner)] ?? "json";
+  return resolveLogical(schema, 0);
 }
 
 export interface ZodSchemaToColumnsOptions {
@@ -49,7 +246,7 @@ export interface ZodSchemaToColumnsOptions {
 
 /**
  * Recursively flatten a Zod object schema into flat SQL columns.
- * Nested objects produce `parent_child` column names.
+ * Nested objects produce `parent__child` column names.
  * Arrays and non-object complex types become JSON columns.
  */
 function flattenSchema(
@@ -68,12 +265,11 @@ function flattenSchema(
     // Exclude check on the original (dotless) path and the flattened key
     if (excludeSet.has(field) || excludeSet.has(fullKey)) continue;
 
-    const { inner, nullable } = unwrap(fieldSchema);
-    const typeName = getTypeName(inner);
+    const { inner, nullable } = unwrapSchema(fieldSchema);
     const isNullable = parentNullable || nullable;
 
-    // Nested object → recurse to flatten
-    if (typeName === "ZodObject") {
+    // Nested object → recurse to flatten (excluding Timestamp & GeoPoint leaf objects)
+    if (shouldFlattenZodObject(inner)) {
       const nestedShape = getShape(inner as z.ZodObject<any>);
       flattenSchema(
         nestedShape,
@@ -88,9 +284,11 @@ function flattenSchema(
       continue;
     }
 
-    // Arrays and other complex types → JSON
-    const logical = LOGICAL_MAP[typeName] ?? "json";
-    const isPK = fullKey === primaryKey || field === primaryKey;
+    const logical = zodTypeToLogical(inner);
+    const isPK =
+      fullKey === primaryKey ||
+      field === primaryKey ||
+      (columnMap[fullKey] ?? columnMap[field]) === primaryKey;
     const colName = columnMap[fullKey] ?? columnMap[field] ?? fullKey;
 
     columns.push({
@@ -107,8 +305,8 @@ function flattenSchema(
  * suitable for SQL table creation.
  *
  * Nested ZodObject fields are recursively flattened into separate columns
- * with underscore-separated names (e.g. `address.street` → `address_street`).
- * Arrays become JSON columns.
+ * with double-underscore-separated names (e.g. `address.street` → `address__street`).
+ * Arrays and heterogeneous unions/records become JSON columns.
  */
 export function zodSchemaToColumns(
   schema: z.ZodObject<any>,
@@ -120,7 +318,16 @@ export function zodSchemaToColumns(
   const shape = getShape(schema);
   const columns: SqlColumn[] = [];
 
-  flattenSchema(shape, dialect, "", false, excludeSet, columnMap, primaryKey, columns);
+  flattenSchema(
+    shape,
+    dialect,
+    "",
+    false,
+    excludeSet,
+    columnMap,
+    primaryKey,
+    columns,
+  );
 
   // Internal version column used by the worker to discard out-of-order
   // PubSub deliveries (added unconditionally — never excluded).

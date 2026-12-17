@@ -27,6 +27,7 @@
  * ```
  */
 
+import type { z } from "zod";
 import { getHistoryShadowKey } from "../history/inject";
 import { parsePathTemplate } from "../shared/path-template";
 import { serializeDocument } from "./serializer";
@@ -62,6 +63,8 @@ interface SyncRepoMeta {
   documentPathTemplate: string | null;
   /** Shadow history field key to exclude automatically from synced payloads. */
   historyShadowKey: string | null;
+  /** Optional Zod schema used for schema-aware flat serialization. */
+  schema: z.ZodObject<any> | null;
 }
 
 function syncMetaFromConfig(cfg: any): SyncRepoMeta {
@@ -84,6 +87,7 @@ function syncMetaFromConfig(cfg: any): SyncRepoMeta {
         ? parsed.documentPathTemplate
         : null,
     historyShadowKey: getHistoryShadowKey(cfg?.history),
+    schema: cfg?.schema ?? null,
   };
 }
 
@@ -105,6 +109,7 @@ function syncMetaFromRepo(repo: any): SyncRepoMeta {
       typeof repo?._historyShadowKey === "string"
         ? repo._historyShadowKey
         : getHistoryShadowKey(repo?._historyConfig),
+    schema: repo?.schema ?? repo?._schema ?? null,
   };
 }
 
@@ -226,6 +231,7 @@ export function createSyncTriggers<M extends Record<string, any>>(
 
           const docId = String(data[documentKey] ?? after.id);
           const serialized = serializeDocument(data, {
+            schema: meta.schema ?? undefined,
             exclude: effectiveExclude,
             columnMap: repoCfg?.columnMap,
             flat: repoCfg?.flat,
@@ -249,6 +255,7 @@ export function createSyncTriggers<M extends Record<string, any>>(
 
           const docId = String(data[documentKey] ?? after.id);
           const serialized = serializeDocument(data, {
+            schema: meta.schema ?? undefined,
             exclude: effectiveExclude,
             columnMap: repoCfg?.columnMap,
             flat: repoCfg?.flat,
