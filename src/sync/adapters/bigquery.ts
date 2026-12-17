@@ -43,10 +43,12 @@
 import type { BigQuery } from "@google-cloud/bigquery";
 import type { z } from "zod";
 import { SYNC_VERSION_COLUMN } from "../constants";
+import { lazyProxy } from "../lazy";
 import { zodSchemaToColumns } from "../schema-mapper";
 import { serializeValue, unflattenDocument } from "../serializer";
 import type {
   LogicalType,
+  OrFactory,
   RepoSyncConfig,
   SqlAdapter,
   SqlColumn,
@@ -240,11 +242,10 @@ export interface BigQueryAdapterOptions {
    * Typed as the structural {@link BigQueryLike} (a superset satisfied by
    * `BigQuery` from `@google-cloud/bigquery`) to avoid TypeScript nominal
    * mismatches when the consumer's project ends up with two copies of
-   * `@google-cloud/bigquery` in different `node_modules`. Pass
-   * `new BigQuery({...})` from your own install — it satisfies this shape
-   * structurally.
+   * Pass `new BigQuery({...})` (or a lazy factory `() => new BigQuery({...})`)
+   * from your own install — it satisfies this shape structurally.
    */
-  bigquery: BigQueryLike | BigQuery;
+  bigquery: OrFactory<BigQueryLike | BigQuery>;
   /**
    * Optional pre-built Storage Write `WriterClient`. When omitted a new
    * one is created lazily on first use.
@@ -346,7 +347,7 @@ export class BigQueryAdapter implements SqlAdapter {
   >();
 
   constructor(options: BigQueryAdapterOptions) {
-    this.bigquery = options.bigquery;
+    this.bigquery = lazyProxy(options.bigquery);
     this.projectId = options.projectId;
     this.datasetId = options.datasetId;
     this.maxStaleness =
@@ -1076,4 +1077,17 @@ export class BigQueryAdapter implements SqlAdapter {
       }
     }
   }
+}
+
+/**
+ * Lazy factory helper for creating a {@link BigQueryAdapter} (mirrors {@link defineMeilisearchAdapter}).
+ * Accepts either options directly or a factory `() => BigQueryAdapterOptions` evaluated only on first write/DDL use.
+ */
+export function defineBigQueryAdapter(
+  options: OrFactory<BigQueryAdapterOptions>,
+): () => BigQueryAdapter {
+  const factory = () =>
+    new BigQueryAdapter(typeof options === "function" ? options() : options);
+  (factory as any).adapterName = "bigquery";
+  return factory;
 }

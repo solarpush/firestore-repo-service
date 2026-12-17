@@ -46,10 +46,10 @@ import { createHistoryTriggers } from "../history/triggers";
 import type { HistoryTriggersConfig } from "../history/types";
 import type { ConfiguredRepository } from "../repositories/types";
 import { makeLazyRepo } from "../repositories/factory";
-import type { FirestoreSyncConfig } from "../sync/types";
+import type { FirestoreSyncConfig, OrFactory } from "../sync/types";
 import { createFirestoreSync } from "../sync/create-sync";
 import {
-  MeilisearchAdapter,
+  defineMeilisearchAdapter,
   type MeilisearchAdapterOptions,
 } from "../sync/adapters/meilisearch";
 import {
@@ -309,8 +309,10 @@ export function createServers<
      * });
      * ```
      */
-    meilisearchAdapter(options: MeilisearchAdapterOptions<TRepos>) {
-      return () => new MeilisearchAdapter<TRepos>(options);
+    meilisearchAdapter(
+      options: OrFactory<MeilisearchAdapterOptions<TRepos>>,
+    ) {
+      return defineMeilisearchAdapter<TRepos>(options);
     },
 
     /**

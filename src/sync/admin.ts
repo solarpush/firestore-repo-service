@@ -27,11 +27,13 @@ import { MiniRouter } from "../servers/admin/router";
 import { isAuthExtension } from "../servers/auth";
 import { makeLazyRepo } from "../repositories/factory";
 import { getLinkBase, resolveRegion } from "../servers/utils/link-base";
-import type { SyncQueue } from "./queue";
 import { getHistoryShadowKey } from "../history/inject";
+import { createLazyAdaptersResolver, lazyProxy } from "./lazy";
+import type { SyncQueue } from "./queue";
 import { serializeDocument } from "./serializer";
 import type {
   adminsyncConfig,
+  OrFactory,
   PubSubClientDep,
   RepoSyncConfig,
   SyncAdapter,
@@ -274,21 +276,24 @@ function getActiveQueuesForRepo(
  */
 export function createadminsyncServer(
   repoMapping: Record<string, any>,
-  adapterOrAdapters: SyncAdapter | SyncAdapter[],
+  adapterOrAdapters:
+    | OrFactory<SyncAdapter | SyncAdapter[]>
+    | OrFactory<SyncAdapter>[],
   queues: Map<string, SyncQueue>,
   handleMessage: (event: SyncEvent) => Promise<void>,
   config: adminsyncConfig,
   repoConfigs: Record<string, RepoSyncConfig<string> | undefined>,
-  pubsub?: PubSubClientDep,
+  pubsub?: OrFactory<PubSubClientDep>,
   topicPrefix?: string,
 ): (req: any, res: any) => Promise<void> {
   const basePath = (config.basePath ?? "/").replace(/\/$/, "") || "";
   const features = config.featuresFlag ?? {};
   const region = resolveRegion(config.httpsOptions?.region);
+  const resolvedPubsub = pubsub ? lazyProxy(pubsub) : undefined;
 
-  const adapters: SyncAdapter[] = Array.isArray(adapterOrAdapters)
-    ? adapterOrAdapters
-    : [adapterOrAdapters];
+  const resolveAdapters = Array.isArray(adapterOrAdapters)
+    ? createLazyAdaptersResolver(undefined, adapterOrAdapters)
+    : createLazyAdaptersResolver(adapterOrAdapters);
 
   const rawMapping: Record<string, any> | undefined = (repoMapping as any)
     ?.rawMapping;
@@ -320,9 +325,7 @@ export function createadminsyncServer(
       continue;
     }
 
-    const activeAdapters = repoCfg?.adapters && repoCfg.adapters.length > 0
-      ? adapters.filter((a) => repoCfg.adapters!.includes(a.name))
-      : adapters;
+    let resolvedActiveAdapters: SyncAdapter[] | undefined;
 
     const historyShadowKey =
       typeof (repo as any)._historyShadowKey === "string"
@@ -338,7 +341,16 @@ export function createadminsyncServer(
       isGroup,
       repoCfg,
       repo,
-      adapters: activeAdapters,
+      get adapters(): SyncAdapter[] {
+        if (!resolvedActiveAdapters) {
+          const all = resolveAdapters();
+          resolvedActiveAdapters =
+            repoCfg?.adapters && repoCfg.adapters.length > 0
+              ? all.filter((a) => repoCfg.adapters!.includes(a.name))
+              : all;
+        }
+        return resolvedActiveAdapters;
+      },
       historyShadowKey,
     });
   }
@@ -949,7 +961,7 @@ export function createadminsyncServer(
       const checks: CheckResult[] = [];
 
       // Check each configured adapter
-      for (const adapter of adapters) {
+      for (const adapter of resolveAdapters()) {
         if (adapter.name === "bigquery") {
           try {
             await adapter.targetExists("__nonexistent_health_check__");
@@ -1091,11 +1103,11 @@ export function createadminsyncServer(
       }
 
       // --- Pub/Sub checks ---
-      if (pubsub) {
+      if (resolvedPubsub) {
         for (const info of repoInfos) {
           const topicName = `${tPrefix}-${info.name}`;
           try {
-            const topic = (pubsub as any).topic(topicName);
+            const topic = (resolvedPubsub as any).topic(topicName);
             if (typeof topic.exists === "function") {
               const [exists] = await topic.exists();
               checks.push({

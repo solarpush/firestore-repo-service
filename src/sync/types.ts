@@ -428,8 +428,10 @@ export interface SyncDeps {
 
 /** Options for `createSyncTriggers()`. */
 export interface SyncTriggersConfig<M = Record<string, any>> {
-  /** External dependencies — Firestore triggers + PubSub */
-  deps: Pick<SyncDeps, "firestoreTriggers" | "pubsub">;
+  /** External dependencies — Firestore triggers + PubSub (instance or lazy factory) */
+  deps: Pick<SyncDeps, "firestoreTriggers"> & {
+    pubsub: OrFactory<PubSubClientDep>;
+  };
   /** PubSub topic name prefix (topics will be `{prefix}-{repoName}`) */
   topicPrefix?: string;
   /**
@@ -444,8 +446,10 @@ export interface SyncTriggersConfig<M = Record<string, any>> {
 
 /** Options for `createSyncWorker()`. */
 export interface SyncWorkerConfig<M = Record<string, any>> {
-  /** External dependencies — PubSub handler + client */
-  deps: Pick<SyncDeps, "pubsubHandler" | "pubsub">;
+  /** External dependencies — PubSub handler + client (instance or lazy factory) */
+  deps: Pick<SyncDeps, "pubsubHandler"> & {
+    pubsub: OrFactory<PubSubClientDep>;
+  };
   /**
    * Adapter(s) to flush data to. Accepts a single adapter, an array of adapters,
    * or a lazy factory returning one or more adapters.

@@ -1,9 +1,14 @@
-export { BigQueryAdapter, bigqueryDialect, SchemaTypeMismatchError } from "./bigquery";
+export {
+  BigQueryAdapter,
+  bigqueryDialect,
+  defineBigQueryAdapter,
+  SchemaTypeMismatchError,
+} from "./bigquery";
 export type {
   BigQueryAdapterOptions,
   BigQueryTransformContext,
 } from "./bigquery";
-export { MeilisearchAdapter } from "./meilisearch";
+export { defineMeilisearchAdapter, MeilisearchAdapter } from "./meilisearch";
 export type {
   MeilisearchAdapterOptions,
   MeilisearchIndexSettings,

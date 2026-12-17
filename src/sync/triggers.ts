@@ -30,6 +30,7 @@
 import type { z } from "zod";
 import { getHistoryShadowKey } from "../history/inject";
 import { parsePathTemplate } from "../shared/path-template";
+import { lazyProxy } from "./lazy";
 import { serializeDocument } from "./serializer";
 import type { RepoSyncConfig, SyncEvent, SyncTriggersConfig } from "./types";
 
@@ -130,7 +131,7 @@ export function createSyncTriggers<M extends Record<string, any>>(
   config: SyncTriggersConfig<NoInfer<M>>,
 ): Record<string, any> {
   const { onDocumentWritten } = config.deps.firestoreTriggers;
-  const pubsub = config.deps.pubsub;
+  const pubsub = lazyProxy(config.deps.pubsub);
 
   const topicPrefix = config?.topicPrefix ?? DEFAULT_TOPIC_PREFIX;
   const triggers: Record<string, any> = {};

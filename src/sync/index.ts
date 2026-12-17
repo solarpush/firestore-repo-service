@@ -52,7 +52,11 @@ export { serializeDocument, serializeValue, unflattenDocument } from "./serializ
 export type { SerializeDocumentOptions } from "./serializer";
 export { createSyncTriggers } from "./triggers";
 export { createSyncWorker, SchemaTypeMismatchError } from "./worker";
-export { BigQueryAdapter, bigqueryDialect } from "./adapters/bigquery";
+export {
+  BigQueryAdapter,
+  bigqueryDialect,
+  defineBigQueryAdapter,
+} from "./adapters/bigquery";
 export type {
   BigQueryAdapterOptions,
   BigQueryTransformContext,

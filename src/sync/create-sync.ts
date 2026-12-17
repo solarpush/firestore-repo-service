@@ -31,6 +31,7 @@
  */
 
 import { createadminsyncServer } from "./admin";
+import { lazyProxy, memoizeFactory } from "./lazy";
 import type { SyncQueue } from "./queue";
 import { createSyncTriggers } from "./triggers";
 import type {
@@ -43,27 +44,6 @@ import type {
 import { createSyncWorker } from "./worker";
 
 const DEFAULT_TOPIC_PREFIX = "firestore-sync";
-
-/**
- * Wraps a value-or-factory into a lazy proxy that only instantiates
- * when a property is first accessed. If the value is already an instance,
- * returns it as-is (zero overhead).
- */
-function lazyProxy<T extends object>(v: OrFactory<T>): T {
-  if (typeof v !== "function") return v;
-  const factory = v as () => T;
-  let instance: T | undefined;
-  return new Proxy({} as T, {
-    get(_, prop) {
-      if (!instance) instance = factory();
-      return (instance as any)[prop];
-    },
-    has(_, prop) {
-      if (!instance) instance = factory();
-      return prop in (instance as object);
-    },
-  });
-}
 
 export function createFirestoreSync<M extends Record<string, any>>(
   repoMapping: M,
@@ -86,15 +66,21 @@ export function createFirestoreSync<M extends Record<string, any>>(
   // Resolve lazy deps
   const pubsub = lazyProxy(deps.pubsub);
 
-  const rawAdapters = rawAdaptersList
-    ? rawAdaptersList
-    : Array.isArray(rawAdapter)
-      ? rawAdapter
-      : rawAdapter
-        ? [rawAdapter]
-        : [];
+  const sharedSingleOrArrayAdapter =
+    !rawAdaptersList && typeof rawAdapter === "function"
+      ? memoizeFactory(rawAdapter)
+      : undefined;
 
-  const adapters: SyncAdapter[] = rawAdapters.map((a) => lazyProxy(a as any));
+  const adapters: SyncAdapter[] | undefined = sharedSingleOrArrayAdapter
+    ? undefined
+    : (rawAdaptersList
+        ? rawAdaptersList
+        : Array.isArray(rawAdapter)
+          ? rawAdapter
+          : rawAdapter
+            ? [rawAdapter]
+            : []
+      ).map((a) => lazyProxy(a as OrFactory<SyncAdapter>));
 
   // Create triggers (Firestore → PubSub)
   const triggers = createSyncTriggers(repoMapping, {
@@ -107,7 +93,9 @@ export function createFirestoreSync<M extends Record<string, any>>(
   // Create worker (PubSub → Target Adapters)
   const worker = createSyncWorker(repoMapping, {
     deps: { pubsubHandler: deps.pubsubHandler, pubsub },
-    adapters,
+    ...(sharedSingleOrArrayAdapter
+      ? { adapter: sharedSingleOrArrayAdapter }
+      : { adapters }),
     batchSize,
     flushIntervalMs,
     autoMigrate,
@@ -158,7 +146,7 @@ export function createFirestoreSync<M extends Record<string, any>>(
   if (adminConfig) {
     adminHandler = createadminsyncServer(
       repoMapping,
-      adapters,
+      sharedSingleOrArrayAdapter ?? adapters ?? [],
       worker.queues as Map<string, SyncQueue>,
       worker.handleMessage as (event: SyncEvent) => Promise<void>,
       adminConfig,

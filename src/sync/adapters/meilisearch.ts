@@ -24,6 +24,7 @@ import type { z } from "zod";
 import { unflattenDocument } from "../serializer";
 import type {
   ExtractRepoFieldPaths,
+  OrFactory,
   RepoSyncConfig,
   SyncAdapter,
   SyncHealthResult,
@@ -143,18 +144,20 @@ export interface MeilisearchAdapterOptions<
   M extends Record<string, any> = Record<string, any>,
 > {
   /**
-   * Host URL of the Meilisearch instance (e.g. `http://localhost:7700` or `https://ms-xxxx.meilisearch.io`).
+   * Host URL of the Meilisearch instance (e.g. `http://localhost:7700` or `https://ms-xxxx.meilisearch.io`),
+   * or a lazy factory `() => string` (useful for Firebase `defineString` / `defineSecret`).
    * Required if `client` is not provided.
    */
-  host?: string;
+  host?: OrFactory<string>;
   /**
-   * API Key (e.g. master key or admin key) with permissions to read/write indexes.
+   * API Key (e.g. master key or admin key) with permissions to read/write indexes,
+   * or a lazy factory `() => string` (useful for Firebase `defineSecret().value()`).
    */
-  apiKey?: string;
+  apiKey?: OrFactory<string>;
   /**
-   * Existing pre-built Meilisearch client instance.
+   * Existing pre-built Meilisearch client instance, or a lazy factory `() => client`.
    */
-  client?: MeilisearchLike | any;
+  client?: OrFactory<MeilisearchLike | any>;
   /**
    * Custom index settings per target index name (e.g. filterableAttributes, sortableAttributes).
    * When typed with repository mapping `M`, keys are constrained to repo names and attributes
@@ -180,7 +183,8 @@ export interface MeilisearchAdapterOptions<
 
 function instantiateMeilisearch(
   mod: any,
-  options: MeilisearchAdapterOptions<any>,
+  host: string,
+  apiKey?: string,
 ): MeilisearchLike {
   // `meilisearch` >= 0.55 exports `Meilisearch` (lowercase 's'); < 0.55 exported `MeiliSearch`.
   const Ctor =
@@ -195,8 +199,8 @@ function instantiateMeilisearch(
     );
   }
   return new Ctor({
-    host: options.host,
-    apiKey: options.apiKey,
+    host,
+    apiKey,
   });
 }
 
@@ -204,18 +208,27 @@ function instantiateMeilisearch(
 function loadMeilisearchClientSync(
   options: MeilisearchAdapterOptions<any>,
 ): MeilisearchLike {
-  if (options.client) return options.client;
-  if (!options.host) {
+  if (options.client) {
+    return typeof options.client === "function"
+      ? options.client()
+      : options.client;
+  }
+  const host =
+    typeof options.host === "function" ? options.host() : options.host;
+  if (!host) {
     throw new Error(
       "MeilisearchAdapter requires either a `client` instance or a `host` option.",
     );
   }
+  const apiKey =
+    typeof options.apiKey === "function" ? options.apiKey() : options.apiKey;
   try {
     const baseUrl =
+      // @ts-ignore — `import.meta` is only used in ESM builds when `__filename` is absent
       typeof __filename === "string" ? __filename : import.meta.url;
     const req = createRequire(baseUrl);
     const mod = req("meilisearch");
-    return instantiateMeilisearch(mod, options);
+    return instantiateMeilisearch(mod, host, apiKey);
   } catch (err: any) {
     throw new Error(
       `Failed to load the "meilisearch" package. Please install it with:\n` +
@@ -229,16 +242,24 @@ function loadMeilisearchClientSync(
 async function loadMeilisearchClientAsync(
   options: MeilisearchAdapterOptions<any>,
 ): Promise<MeilisearchLike> {
-  if (options.client) return options.client;
-  if (!options.host) {
+  if (options.client) {
+    return typeof options.client === "function"
+      ? options.client()
+      : options.client;
+  }
+  const host =
+    typeof options.host === "function" ? options.host() : options.host;
+  if (!host) {
     throw new Error(
       "MeilisearchAdapter requires either a `client` instance or a `host` option.",
     );
   }
+  const apiKey =
+    typeof options.apiKey === "function" ? options.apiKey() : options.apiKey;
   try {
     // @ts-ignore — `meilisearch` >= 0.55 exposes types only via `exports`, which classic `moduleResolution: "node"` does not resolve
     const mod = await import("meilisearch");
-    return instantiateMeilisearch(mod, options);
+    return instantiateMeilisearch(mod, host, apiKey);
   } catch (err: any) {
     throw new Error(
       `Failed to load the "meilisearch" package. Please install it with:\n` +
@@ -280,7 +301,7 @@ export class MeilisearchAdapter<
 
   constructor(options: MeilisearchAdapterOptions<M>) {
     this.options = options;
-    if (options.client) {
+    if (options.client && typeof options.client !== "function") {
       this._client = options.client;
     }
   }
@@ -493,6 +514,11 @@ export class MeilisearchAdapter<
  */
 export function defineMeilisearchAdapter<
   M extends Record<string, any> = Record<string, any>,
->(options: MeilisearchAdapterOptions<M>): () => MeilisearchAdapter<M> {
-  return () => new MeilisearchAdapter<M>(options);
+>(options: OrFactory<MeilisearchAdapterOptions<M>>): () => MeilisearchAdapter<M> {
+  const factory = () =>
+    new MeilisearchAdapter<M>(
+      typeof options === "function" ? options() : options,
+    );
+  (factory as any).adapterName = "meilisearch";
+  return factory;
 }

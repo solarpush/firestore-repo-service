@@ -11,6 +11,7 @@ import { z } from "zod";
 import { getHistoryShadowKey } from "../history/inject";
 import { SchemaTypeMismatchError } from "./adapters/bigquery";
 import { SYNC_VERSION_COLUMN } from "./constants";
+import { createLazyAdaptersResolver, lazyProxy } from "./lazy";
 import { SyncQueue } from "./queue";
 import { zodSchemaToColumns } from "./schema-mapper";
 import type {
@@ -106,20 +107,15 @@ export function createSyncWorker<M extends Record<string, any>>(
     >,
   } = config;
 
-  // Normalize adapters list
-  const normalizedRawAdapters: any[] = rawAdaptersList
-    ? rawAdaptersList
-    : Array.isArray(rawAdapter)
-      ? rawAdapter
-      : rawAdapter
-        ? [rawAdapter]
-        : [];
-
-  const adapters: SyncAdapter[] = normalizedRawAdapters.map((a) =>
-    typeof a === "function" ? a() : a,
+  // Normalize adapters list lazily so factories are never invoked at module-load time
+  const pubsub = lazyProxy(deps.pubsub);
+  const resolveAdapters = createLazyAdaptersResolver(
+    rawAdapter,
+    rawAdaptersList,
   );
 
   function getAdaptersForRepo(repoName: string): SyncAdapter[] {
+    const adapters = resolveAdapters();
     const repoCfg = repoConfigs[repoName];
     if (repoCfg?.adapters && repoCfg.adapters.length > 0) {
       const allowed = new Set(repoCfg.adapters);
@@ -145,7 +141,7 @@ export function createSyncWorker<M extends Record<string, any>>(
 
     // Per-adapter DLQ topic for isolated failure recovery
     const dlTopicName = `${topicPrefix}-${repoName}-${adapter.name}-dlq`;
-    const dlTopic = deps.pubsub.topic(dlTopicName);
+    const dlTopic = pubsub.topic(dlTopicName);
     let dlTopicEnsured = false;
 
     const ensureDlTopic = async (): Promise<void> => {
