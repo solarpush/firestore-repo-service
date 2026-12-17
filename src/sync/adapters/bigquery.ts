@@ -334,7 +334,7 @@ export class BigQueryAdapter implements SqlAdapter {
     context: BigQueryTransformContext,
   ) => Record<string, unknown>;
   private writerClient: any;
-  /** Cache of `{ writer, primaryKey, timestampColumns, jsonColumns, knownColumns }` per table name. */
+  /** Cache of `{ writer, primaryKey, timestampColumns, jsonColumns, knownColumns, columnTypes, repeatedColumns }` per table name. */
   private readonly writers = new Map<
     string,
     {
@@ -343,6 +343,9 @@ export class BigQueryAdapter implements SqlAdapter {
       timestampColumns?: Set<string>;
       jsonColumns?: Set<string>;
       knownColumns?: Set<string>;
+      columnTypes?: Map<string, string>;
+      repeatedColumns?: Set<string>;
+      requiredColumns?: Set<string>;
     }
   >();
 
@@ -614,6 +617,9 @@ export class BigQueryAdapter implements SqlAdapter {
           meta?.timestampColumns,
           meta?.jsonColumns,
           meta?.knownColumns,
+          meta?.columnTypes,
+          meta?.repeatedColumns,
+          resolvedPk,
         ),
         _CHANGE_TYPE: "UPSERT",
         _CHANGE_SEQUENCE_NUMBER: formatChangeSequenceNumber(
@@ -621,7 +627,7 @@ export class BigQueryAdapter implements SqlAdapter {
         ),
       };
     });
-    await this.appendWithRetry(tableName, writer, cdc);
+    await this.appendWithRetry(tableName, writer, cdc, resolvedPk);
   }
 
   async upsertRows(
@@ -650,6 +656,9 @@ export class BigQueryAdapter implements SqlAdapter {
           meta?.timestampColumns,
           meta?.jsonColumns,
           meta?.knownColumns,
+          meta?.columnTypes,
+          meta?.repeatedColumns,
+          primaryKey,
         ),
         _CHANGE_TYPE: "UPSERT",
         _CHANGE_SEQUENCE_NUMBER: formatChangeSequenceNumber(
@@ -657,7 +666,7 @@ export class BigQueryAdapter implements SqlAdapter {
         ),
       };
     });
-    await this.appendWithRetry(tableName, writer, cdc);
+    await this.appendWithRetry(tableName, writer, cdc, primaryKey);
   }
 
   async deleteRows(
@@ -677,7 +686,7 @@ export class BigQueryAdapter implements SqlAdapter {
       _CHANGE_TYPE: "DELETE",
       _CHANGE_SEQUENCE_NUMBER: "ffffffffffffffff",
     }));
-    await this.appendWithRetry(tableName, writer, cdc);
+    await this.appendWithRetry(tableName, writer, cdc, primaryKey);
   }
 
   // -------- Internal helpers ----------------------------------------------
@@ -700,17 +709,32 @@ export class BigQueryAdapter implements SqlAdapter {
   /** Numeric epoch-milliseconds string pattern */
   private static readonly NUMERIC_STRING_RE = /^-?\d+(?:\.\d+)?$/;
 
+  /** BigQuery valid TIMESTAMP bounds: 0001-01-01T00:00:00Z .. 9999-12-31T23:59:59.999999Z */
+  private static readonly MIN_BQ_TIMESTAMP_MICROS = -62_135_596_800_000_000n;
+  private static readonly MAX_BQ_TIMESTAMP_MICROS = 253_402_300_799_999_999n;
+
+  private static formatBoundedMicros(micros: bigint): string | null {
+    if (
+      micros < BigQueryAdapter.MIN_BQ_TIMESTAMP_MICROS ||
+      micros > BigQueryAdapter.MAX_BQ_TIMESTAMP_MICROS
+    ) {
+      return null;
+    }
+    return micros.toString();
+  }
+
   /**
-   * Convert a Date or epoch-millis number into the epoch-microseconds string
-   * required by the Storage Write API for TIMESTAMP columns.
+   * Convert a Date into the epoch-microseconds string required by the Storage
+   * Write API for TIMESTAMP columns (`null` if out of BigQuery's 0001..9999 range).
    *
    * The JSONWriter encodes through protobuf and a TIMESTAMP field is an
    * `int64`. Passing an ISO string would make `Long.fromString` throw
    * `interior hyphen` on the `-` characters.
    */
-  private static toEpochMicros(d: Date): string {
+  private static toEpochMicros(d: Date): string | null {
     const ms = d.getTime();
-    return (BigInt(ms) * 1000n).toString();
+    if (!Number.isFinite(ms)) return null;
+    return BigQueryAdapter.formatBoundedMicros(BigInt(Math.trunc(ms)) * 1000n);
   }
 
   /**
@@ -755,7 +779,7 @@ export class BigQueryAdapter implements SqlAdapter {
         const micros =
           BigInt(Math.trunc(sec)) * 1_000_000n +
           BigInt(Math.floor(nsec / 1_000));
-        return micros.toString();
+        return BigQueryAdapter.formatBoundedMicros(micros);
       }
 
       if (typeof obj["toDate"] === "function") {
@@ -769,7 +793,9 @@ export class BigQueryAdapter implements SqlAdapter {
 
     if (typeof value === "number" && isKnownTimestampColumn) {
       if (!Number.isFinite(value)) return null;
-      return (BigInt(Math.trunc(value)) * 1000n).toString();
+      return BigQueryAdapter.formatBoundedMicros(
+        BigInt(Math.trunc(value)) * 1000n,
+      );
     }
 
     if (typeof value === "string") {
@@ -781,7 +807,9 @@ export class BigQueryAdapter implements SqlAdapter {
       ) {
         const num = Number(trimmed);
         if (Number.isFinite(num)) {
-          return (BigInt(Math.trunc(num)) * 1000n).toString();
+          return BigQueryAdapter.formatBoundedMicros(
+            BigInt(Math.trunc(num)) * 1000n,
+          );
         }
       }
       const d = new Date(trimmed);
@@ -791,6 +819,123 @@ export class BigQueryAdapter implements SqlAdapter {
     }
 
     return null;
+  }
+
+  /**
+   * Convert a valid timestamp/date representation to integer days since
+   * 1970-01-01 UTC for BigQuery `DATE` columns (`TYPE_INT32` in Storage Write),
+   * or `null` when invalid.
+   */
+  private static coerceDateDays(value: unknown): number | null {
+    const microsStr = BigQueryAdapter.coerceTimestampValue(value, false);
+    if (microsStr === null) return null;
+    const micros = BigInt(microsStr);
+    const dayMicros = 86_400_000_000n;
+    const days =
+      micros >= 0n
+        ? micros / dayMicros
+        : (micros - dayMicros + 1n) / dayMicros;
+    return Number(days);
+  }
+
+  /**
+   * Convert a valid timestamp/date representation to `"YYYY-MM-DD HH:MM:SS.mmm"`
+   * for BigQuery `DATETIME` columns (`TYPE_STRING` in Storage Write),
+   * or `null` when invalid.
+   */
+  private static coerceDatetimeString(value: unknown): string | null {
+    const microsStr = BigQueryAdapter.coerceTimestampValue(value, false);
+    if (microsStr === null) return null;
+    const ms = Number(BigInt(microsStr) / 1000n);
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return null;
+    return d.toISOString().replace("T", " ").replace("Z", "");
+  }
+
+  /**
+   * Validate/normalize a single non-null field value against a known BigQuery
+   * column type. Incompatible runtime types on legacy documents fall back to
+   * `null` rather than guessing lossy coercions or crashing protobuf encoding
+   * for the entire batch.
+   */
+  private static normalizeTypedColumnValue(
+    value: unknown,
+    colType: string,
+    isRepeated: boolean,
+  ): unknown {
+    if (value === null || value === undefined) return null;
+
+    if (isRepeated) {
+      if (!Array.isArray(value)) return null;
+      return value
+        .map((item) =>
+          BigQueryAdapter.normalizeTypedColumnValue(item, colType, false),
+        )
+        .filter((item) => item !== null);
+    }
+
+    switch (colType) {
+      case "JSON":
+        return BigQueryAdapter.normalizeJsonColumnValue(value);
+
+      case "TIMESTAMP":
+        return BigQueryAdapter.coerceTimestampValue(value, true);
+
+      case "DATE":
+        return BigQueryAdapter.coerceDateDays(value);
+
+      case "DATETIME":
+        return BigQueryAdapter.coerceDatetimeString(value);
+
+      case "STRING":
+      case "GEOGRAPHY":
+      case "TIME":
+        return typeof value === "string" ? value : null;
+
+      case "FLOAT64":
+        return typeof value === "number" && Number.isFinite(value)
+          ? value
+          : null;
+
+      case "INT64": {
+        if (typeof value === "number") {
+          return Number.isFinite(value) && Number.isInteger(value)
+            ? value
+            : null;
+        }
+        if (typeof value === "bigint") {
+          return value >= -9223372036854775808n &&
+            value <= 9223372036854775807n
+            ? value.toString()
+            : null;
+        }
+        return null;
+      }
+
+      case "NUMERIC":
+      case "BIGNUMERIC": {
+        if (typeof value === "number") {
+          return Number.isFinite(value) ? value.toString() : null;
+        }
+        if (typeof value === "bigint") {
+          return value.toString();
+        }
+        return null;
+      }
+
+      case "BOOL":
+        return typeof value === "boolean" ? value : null;
+
+      case "BYTES": {
+        if (Buffer.isBuffer(value)) return value;
+        if (value instanceof Uint8Array) return Buffer.from(value);
+        if (typeof value === "string") return value;
+        return null;
+      }
+
+      default:
+        return value;
+    }
   }
 
   /**
@@ -839,6 +984,9 @@ export class BigQueryAdapter implements SqlAdapter {
     timestampColumns?: Set<string>,
     jsonColumns?: Set<string>,
     knownColumns?: Set<string>,
+    columnTypes?: Map<string, string>,
+    repeatedColumns?: Set<string>,
+    primaryKey?: string,
   ): Record<string, unknown> {
     let sourceRow = row;
 
@@ -885,6 +1033,23 @@ export class BigQueryAdapter implements SqlAdapter {
         continue;
       }
 
+      // Never null out a non-null primary key value
+      if (primaryKey && k === primaryKey) {
+        out[k] = typeof v === "string" ? v : String(v);
+        continue;
+      }
+
+      const colType = columnTypes?.get(k);
+      if (colType !== undefined) {
+        const isRepeated = Boolean(repeatedColumns?.has(k));
+        out[k] = BigQueryAdapter.normalizeTypedColumnValue(
+          v,
+          colType,
+          isRepeated,
+        );
+        continue;
+      }
+
       const isTimestampCol = Boolean(timestampColumns?.has(k));
       const isJsonCol = Boolean(jsonColumns?.has(k));
 
@@ -894,8 +1059,7 @@ export class BigQueryAdapter implements SqlAdapter {
       }
 
       if (isTimestampCol) {
-        const micros = BigQueryAdapter.coerceTimestampValue(v, true);
-        out[k] = micros ?? v;
+        out[k] = BigQueryAdapter.coerceTimestampValue(v, true);
         continue;
       }
 
@@ -951,17 +1115,102 @@ export class BigQueryAdapter implements SqlAdapter {
 
   private async appendWithRetry(
     tableName: string,
-    writer: any,
+    initialWriter: any,
     rows: Record<string, unknown>[],
+    primaryKey?: string,
   ): Promise<void> {
+    let activeWriter: any = initialWriter;
+    const requiredCols = this.writers.get(tableName)?.requiredColumns;
+
+    if (requiredCols && requiredCols.size > 0) {
+      let hasMissingRequired = false;
+      for (const row of rows) {
+        for (const reqCol of requiredCols) {
+          if (row[reqCol] === null || row[reqCol] === undefined) {
+            hasMissingRequired = true;
+            break;
+          }
+        }
+        if (hasMissingRequired) break;
+      }
+
+      if (hasMissingRequired) {
+        const validRows: Record<string, unknown>[] = [];
+        let firstMissingCol = "";
+        let skippedCount = 0;
+        for (const row of rows) {
+          let missingCol: string | undefined;
+          for (const reqCol of requiredCols) {
+            if (row[reqCol] === null || row[reqCol] === undefined) {
+              missingCol = reqCol;
+              break;
+            }
+          }
+          if (missingCol) {
+            skippedCount++;
+            if (!firstMissingCol) firstMissingCol = missingCol;
+          } else {
+            validRows.push(row);
+          }
+        }
+
+        if (validRows.length > 0) {
+          await this.appendWithRetry(
+            tableName,
+            activeWriter,
+            validRows,
+            primaryKey,
+          );
+        }
+        throw new Error(
+          `BigQueryAdapter: missing REQUIRED (NOT NULL) column "${firstMissingCol}" on table "${tableName}" (${skippedCount} invalid row(s) isolated; ${validRows.length} valid row(s) persisted).`,
+        );
+      }
+    }
+
     await withRetry(async () => {
+      if (!activeWriter) {
+        activeWriter = await this.getOrCreateWriter(tableName, primaryKey);
+      }
+
+      let pending: any;
       try {
-        const pending = writer.appendRows(rows);
+        pending = activeWriter.appendRows(rows);
+      } catch (encodeErr) {
+        // Synchronous error before any gRPC call (e.g. protobuf row encoding
+        // failure on a custom REQUIRED column). When batching >1 row with a
+        // real JSONWriter, isolate valid rows in memory so healthy rows in the
+        // batch are still written before surfacing the offending row's error.
+        if (
+          rows.length > 1 &&
+          typeof activeWriter?._encoder?.encodeRows === "function"
+        ) {
+          const validRows: Record<string, unknown>[] = [];
+          let firstBadRowErr: unknown = encodeErr;
+          for (const row of rows) {
+            try {
+              activeWriter._encoder.encodeRows([row]);
+              validRows.push(row);
+            } catch (rowErr) {
+              firstBadRowErr ??= rowErr;
+            }
+          }
+          if (validRows.length > 0) {
+            const partialPending = activeWriter.appendRows(validRows);
+            await partialPending.getResult();
+          }
+          throw firstBadRowErr;
+        }
+        throw encodeErr;
+      }
+
+      try {
         await pending.getResult();
       } catch (err) {
-        // On certain errors (schema drift, broken connection) drop the
-        // cached writer so the next call rebuilds it.
+        // On stream/server errors (schema drift, broken connection) drop the
+        // cached writer so the next retry or call rebuilds a fresh stream.
         this.onSchemaChange(tableName);
+        activeWriter = null;
         throw err;
       }
     });
@@ -1033,6 +1282,25 @@ export class BigQueryAdapter implements SqlAdapter {
           )
         : undefined;
 
+    const columnTypes = new Map<string, string>();
+    const repeatedColumns = new Set<string>();
+    const requiredColumns = new Set<string>();
+    for (const f of bqSchema.fields as Array<{
+      name: string;
+      type?: string;
+      mode?: string;
+    }>) {
+      if (f.type) {
+        columnTypes.set(f.name, normalizeBigQueryType(String(f.type)));
+      }
+      const mode = String(f.mode ?? "").toUpperCase();
+      if (mode === "REPEATED") {
+        repeatedColumns.add(f.name);
+      } else if (mode === "REQUIRED") {
+        requiredColumns.add(f.name);
+      }
+    }
+
     const destinationTable = `projects/${this.projectId}/datasets/${this.datasetId}/tables/${tableName}`;
     // Pass `DefaultStream` as `streamId` (not `streamType`): the `_default`
     // stream is implicit on every table, so the client must short-circuit to
@@ -1055,6 +1323,9 @@ export class BigQueryAdapter implements SqlAdapter {
       timestampColumns,
       jsonColumns,
       knownColumns,
+      columnTypes: columnTypes.size > 0 ? columnTypes : undefined,
+      repeatedColumns: repeatedColumns.size > 0 ? repeatedColumns : undefined,
+      requiredColumns: requiredColumns.size > 0 ? requiredColumns : undefined,
     });
     return writer;
   }

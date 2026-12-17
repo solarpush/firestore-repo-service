@@ -1,13 +1,29 @@
+import { plugin } from "bun";
 import { describe, expect, spyOn, test } from "bun:test";
 import * as bqStorage from "@google-cloud/bigquery-storage";
+import { readFileSync } from "node:fs";
 import { z } from "zod";
-import { createRepositoryConfig, createRepositoryMapping, createServers } from "../../src/index";
 import { BigQueryAdapter, defineBigQueryAdapter } from "../../src/sync/adapters/bigquery";
 import { defineMeilisearchAdapter, MeilisearchAdapter } from "../../src/sync/adapters/meilisearch";
 import { createFirestoreSync } from "../../src/sync/create-sync";
 import { lazyProxy } from "../../src/sync/lazy";
 import type { SyncAdapter } from "../../src/sync/types";
 import { createSyncWorker } from "../../src/sync/worker";
+
+plugin({
+  name: "raw-js-as-text-lazy-adapters-test",
+  setup(build) {
+    build.onLoad({ filter: /\.raw\.js$/ }, (args) => ({
+      contents: `export default ${JSON.stringify(
+        readFileSync(args.path, "utf8"),
+      )};`,
+      loader: "js",
+    }));
+  },
+});
+
+const { createRepositoryConfig, createRepositoryMapping, createServers } =
+  await import("../../src/index");
 
 const userSchema = z.object({
   docId: z.string(),

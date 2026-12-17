@@ -233,6 +233,14 @@ export function createSyncWorker<M extends Record<string, any>>(
     const primaryKey = columnMap?.[documentKey] ?? documentKey;
 
     if (syncEvent.data) {
+      if (
+        syncEvent.docId &&
+        syncEvent.data[primaryKey] == null &&
+        !effectiveExclude?.includes(documentKey) &&
+        !effectiveExclude?.includes(primaryKey)
+      ) {
+        syncEvent.data[primaryKey] = syncEvent.docId;
+      }
       syncEvent.data[SYNC_VERSION_COLUMN] = syncEvent.version ?? Date.now();
     }
 

@@ -1,6 +1,10 @@
 import type { z } from "zod";
 import { getShape } from "../shared/zod-compat";
-import { shouldFlattenZodObject, unwrapSchema } from "./schema-mapper";
+import {
+  shouldFlattenZodObject,
+  unwrapSchema,
+  zodTypeToLogical,
+} from "./schema-mapper";
 import type { RepoSyncConfig } from "./types";
 
 /**
@@ -205,9 +209,12 @@ function flattenObject(
       typeof value === "object" &&
       !isNonPlainLeafObject(value);
 
+    const fieldSchema = shape?.[key];
+    const isScalarNonJsonField =
+      fieldSchema !== undefined && zodTypeToLogical(fieldSchema) !== "json";
+
     if (isCandidateObject) {
       if (shape) {
-        const fieldSchema = shape[key];
         const inner = fieldSchema ? unwrapSchema(fieldSchema).inner : undefined;
         if (inner && shouldFlattenZodObject(inner)) {
           flattenObject(
@@ -217,6 +224,17 @@ function flattenObject(
             seen,
             depth + 1,
             getShape(inner),
+          );
+        } else if (isScalarNonJsonField) {
+          // Legacy doc holds a plain object where the schema expects a scalar
+          // (e.g. STRING / FLOAT64 / BOOL / TIMESTAMP): keep as object so typed
+          // SQL adapters (BigQuery) recognize the mismatch and fall back to NULL
+          // instead of storing a stringified JSON blob in a STRING column.
+          result[flatKey] = serializeValue(
+            value,
+            { stringifyArrays: false },
+            seen,
+            depth + 1,
           );
         } else {
           // Schema declares this field as a JSON leaf (e.g. z.record, z.union, z.any)
@@ -233,6 +251,14 @@ function flattenObject(
           depth + 1,
         );
       }
+    } else if (isScalarNonJsonField && Array.isArray(value)) {
+      // Legacy doc holds an array where the schema expects a scalar column
+      result[flatKey] = serializeValue(
+        value,
+        { stringifyArrays: false },
+        seen,
+        depth + 1,
+      );
     } else {
       result[flatKey] = serializeValue(value, undefined, seen, depth + 1);
     }

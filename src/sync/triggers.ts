@@ -231,7 +231,11 @@ export function createSyncTriggers<M extends Record<string, any>>(
           if (!data) return;
 
           const docId = String(data[documentKey] ?? after.id);
-          const serialized = serializeDocument(data, {
+          const sourceData =
+            data[documentKey] == null
+              ? { [documentKey]: docId, ...data }
+              : data;
+          const serialized = serializeDocument(sourceData, {
             schema: meta.schema ?? undefined,
             exclude: effectiveExclude,
             columnMap: repoCfg?.columnMap,
@@ -255,7 +259,11 @@ export function createSyncTriggers<M extends Record<string, any>>(
           if (!data) return;
 
           const docId = String(data[documentKey] ?? after.id);
-          const serialized = serializeDocument(data, {
+          const sourceData =
+            data[documentKey] == null
+              ? { [documentKey]: docId, ...data }
+              : data;
+          const serialized = serializeDocument(sourceData, {
             schema: meta.schema ?? undefined,
             exclude: effectiveExclude,
             columnMap: repoCfg?.columnMap,
