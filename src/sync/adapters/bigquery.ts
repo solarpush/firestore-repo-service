@@ -405,25 +405,39 @@ export class BigQueryAdapter implements SqlAdapter {
     if (!exists) {
       await this.createTable({ tableName: targetName, columns });
     } else {
-      const existing = await this.getTableColumnsWithTypes(targetName);
+      const existing = await this.getTableColumnsMetadata(targetName);
       const missing: typeof columns = [];
+      const dropNotNullCols: string[] = [];
       for (const col of columns) {
-        const existingType = existing.get(col.name);
-        if (existingType === undefined) {
+        const existingMeta = existing.get(col.name);
+        if (existingMeta === undefined) {
           missing.push(col);
           continue;
         }
-        if (!isBigQueryTypeCompatible(existingType, col.sqlType)) {
+        if (!isBigQueryTypeCompatible(existingMeta.type, col.sqlType)) {
           throw new SchemaTypeMismatchError(
             targetName,
             col.name,
-            existingType,
+            existingMeta.type,
             col.sqlType,
           );
+        }
+        if (existingMeta.required && !col.isPrimaryKey) {
+          dropNotNullCols.push(col.name);
         }
       }
       if (missing.length > 0) {
         await this.addColumns(targetName, missing);
+      }
+      if (dropNotNullCols.length > 0) {
+        const qi = (id: string) => this.dialect.quoteIdentifier(id);
+        for (const colName of dropNotNullCols) {
+          await this.bigquery.query({
+            query: `ALTER TABLE ${this.fqn(targetName)} ALTER COLUMN ${qi(colName)} DROP NOT NULL;`,
+          });
+        }
+      }
+      if (missing.length > 0 || dropNotNullCols.length > 0) {
         await this.onSchemaChange?.(targetName);
       }
     }
@@ -510,15 +524,29 @@ export class BigQueryAdapter implements SqlAdapter {
     return fields.map((f) => f.name);
   }
 
+  private async getTableColumnsMetadata(
+    tableName: string,
+  ): Promise<Map<string, { type: string; required: boolean }>> {
+    const [metadata] = await this.dataset.table(tableName).getMetadata();
+    const fields: Array<{ name: string; type: string; mode?: string }> =
+      metadata.schema?.fields ?? [];
+    const result = new Map<string, { type: string; required: boolean }>();
+    for (const f of fields) {
+      result.set(f.name, {
+        type: normalizeBigQueryType(f.type),
+        required: String(f.mode ?? "").toUpperCase() === "REQUIRED",
+      });
+    }
+    return result;
+  }
+
   async getTableColumnsWithTypes(
     tableName: string,
   ): Promise<Map<string, string>> {
-    const [metadata] = await this.dataset.table(tableName).getMetadata();
-    const fields: Array<{ name: string; type: string }> =
-      metadata.schema?.fields ?? [];
+    const meta = await this.getTableColumnsMetadata(tableName);
     const result = new Map<string, string>();
-    for (const f of fields) {
-      result.set(f.name, normalizeBigQueryType(f.type));
+    for (const [name, info] of meta) {
+      result.set(name, info.type);
     }
     return result;
   }
@@ -534,7 +562,7 @@ export class BigQueryAdapter implements SqlAdapter {
     }
     const cols = table.columns
       .map((c) => {
-        const notNull = c.isPrimaryKey ? " NOT NULL" : "";
+        const notNull = c.name === pk ? " NOT NULL" : "";
         return `  ${qi(c.name)} ${c.sqlType}${notNull}`;
       })
       .join(",\n");

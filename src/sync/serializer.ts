@@ -438,12 +438,16 @@ export function serializeDocument(
       // Also check top-level prefix for excludes (e.g. exclude "address" removes all address__* cols)
       const topLevel = flatKey.split("__")[0]!;
       if (topLevel !== flatKey && exclude.has(topLevel)) continue;
-      const column =
-        columnMap[flatKey] ??
-        (flatKey.includes("__")
-          ? columnMap[flatKey.split("__").pop()!]
-          : undefined) ??
-        flatKey;
+      const leafKey = flatKey.includes("__")
+        ? flatKey.split("__").pop()!
+        : undefined;
+      const bareMapped =
+        leafKey !== undefined &&
+        !(leafKey in sourceDoc) &&
+        !(rootShape && leafKey in rootShape)
+          ? columnMap[leafKey]
+          : undefined;
+      const column = columnMap[flatKey] ?? bareMapped ?? flatKey;
       result[column] = value;
     }
   } else {

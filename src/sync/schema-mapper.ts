@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   getInnerType,
   getLiteralValues,
+  getNativeEnumValues,
   getPipeEndpoints,
   getShape,
   getTypeName,
@@ -119,13 +120,15 @@ export function isGeoPointObject(schema: z.ZodType): boolean {
 }
 
 /**
- * Whether a ZodObject represents a structured sub-record that should be
- * flattened into `parent__child` columns (as opposed to a Timestamp or GeoPoint
- * leaf value).
+ * Whether a ZodObject represents a structured sub-record with at least one
+ * declared property that should be flattened into `parent__child` columns
+ * (as opposed to a Timestamp, GeoPoint, or free-form empty `z.object({})` /
+ * `.passthrough()` map which maps to a `JSON` column).
  */
 export function shouldFlattenZodObject(schema: z.ZodType): boolean {
   return (
     getTypeName(schema) === "ZodObject" &&
+    Object.keys(getShape(schema)).length > 0 &&
     !isFirestoreTimestampObject(schema) &&
     !isGeoPointObject(schema)
   );
@@ -178,9 +181,26 @@ const LOGICAL_MAP: Record<string, LogicalType> = {
   ZodBigInt: "bigint",
   ZodBoolean: "boolean",
   ZodDate: "timestamp",
-  ZodEnum: "string",
-  ZodNativeEnum: "string",
 };
+
+function resolveEnumLogical(schema: z.ZodType): LogicalType {
+  const entries = getNativeEnumValues(schema);
+  const keys = Object.keys(entries);
+  if (keys.length === 0) return "string";
+
+  // Filter out TypeScript numeric enum reverse-mapping keys (`"0": "Draft"`)
+  const runtimeValues = keys
+    .filter((k) => {
+      const v = entries[k];
+      return !(typeof v === "string" && typeof entries[v] === "number");
+    })
+    .map((k) => entries[k]);
+
+  if (runtimeValues.length === 0) return "string";
+  if (runtimeValues.every((v) => typeof v === "string")) return "string";
+  if (runtimeValues.every((v) => typeof v === "number")) return "number";
+  return "json";
+}
 
 function resolveLogical(schema: z.ZodType, depth = 0): LogicalType {
   if (!schema || depth > 8) return "json";
@@ -188,6 +208,10 @@ function resolveLogical(schema: z.ZodType, depth = 0): LogicalType {
   const typeName = getTypeName(inner);
 
   if (LOGICAL_MAP[typeName]) return LOGICAL_MAP[typeName];
+
+  if (typeName === "ZodEnum" || typeName === "ZodNativeEnum") {
+    return resolveEnumLogical(inner);
+  }
 
   if (typeName === "ZodLiteral") {
     const defined = getLiteralValues(inner).filter(
@@ -251,6 +275,7 @@ export interface ZodSchemaToColumnsOptions {
  */
 function flattenSchema(
   shape: Record<string, z.ZodType>,
+  rootShape: Record<string, z.ZodType>,
   dialect: SqlDialect,
   prefix: string,
   parentNullable: boolean,
@@ -262,8 +287,14 @@ function flattenSchema(
   for (const [field, fieldSchema] of Object.entries(shape)) {
     const fullKey = prefix ? `${prefix}__${field}` : field;
 
-    // Exclude check on the original (dotless) path and the flattened key
-    if (excludeSet.has(field) || excludeSet.has(fullKey)) continue;
+    // Exclude check: match full flattened path, or bare field name only at root
+    // (or when `field` does not collide with a top-level schema key).
+    if (
+      excludeSet.has(fullKey) ||
+      ((!prefix || !(field in rootShape)) && excludeSet.has(field))
+    ) {
+      continue;
+    }
 
     const { inner, nullable } = unwrapSchema(fieldSchema);
     const isNullable = parentNullable || nullable;
@@ -273,6 +304,7 @@ function flattenSchema(
       const nestedShape = getShape(inner as z.ZodObject<any>);
       flattenSchema(
         nestedShape,
+        rootShape,
         dialect,
         fullKey,
         isNullable,
@@ -285,11 +317,25 @@ function flattenSchema(
     }
 
     const logical = zodTypeToLogical(inner);
+    // Bare leaf-name `columnMap[field]` shorthand only applies at root or when
+    // `field` is not also a root schema key (prevents `columnMap: { docId: "id" }`
+    // from hijacking nested `localPartner__docId` into a duplicate `id` column).
+    const bareMapped =
+      !prefix || !(field in rootShape) ? columnMap[field] : undefined;
+    const candidateColName = columnMap[fullKey] ?? bareMapped ?? fullKey;
+    const colName = columns.some((c) => c.name === candidateColName)
+      ? fullKey
+      : candidateColName;
+    if (columns.some((c) => c.name === colName)) continue;
+
+    // Primary key only matches at root (`!prefix`) — or an explicit flattened path
+    // (`fullKey === primaryKey` / `columnMap[fullKey] === primaryKey`) — so nested
+    // sub-object keys like `localPartner__docId` are never marked `isPrimaryKey: true`.
     const isPK =
-      fullKey === primaryKey ||
-      field === primaryKey ||
-      (columnMap[fullKey] ?? columnMap[field]) === primaryKey;
-    const colName = columnMap[fullKey] ?? columnMap[field] ?? fullKey;
+      primaryKey !== undefined &&
+      (fullKey === primaryKey ||
+        columnMap[fullKey] === primaryKey ||
+        (!prefix && (field === primaryKey || colName === primaryKey)));
 
     columns.push({
       name: colName,
@@ -319,6 +365,7 @@ export function zodSchemaToColumns(
   const columns: SqlColumn[] = [];
 
   flattenSchema(
+    shape,
     shape,
     dialect,
     "",

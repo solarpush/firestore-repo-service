@@ -465,11 +465,22 @@ export function createadminsyncServer(
 
       for (const adapter of info.adapters) {
         if (typeof adapter.healthCheck === "function") {
+          const effectiveRepoCfg = info.historyShadowKey
+            ? {
+                ...info.repoCfg,
+                exclude: Array.from(
+                  new Set([
+                    ...(info.repoCfg?.exclude ?? []),
+                    info.historyShadowKey,
+                  ]),
+                ),
+              }
+            : info.repoCfg;
           const h = await adapter.healthCheck({
             targetName: info.tableName,
             primaryKey: info.documentKey,
             schema: info.schema ?? undefined,
-            repoConfig: info.repoCfg,
+            repoConfig: effectiveRepoCfg,
           });
           results.push({ adapterName: adapter.name, health: h });
         } else {

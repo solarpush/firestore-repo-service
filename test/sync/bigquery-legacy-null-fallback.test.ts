@@ -3,8 +3,16 @@ import { describe, expect, spyOn, test } from "bun:test";
 import * as bqStorage from "@google-cloud/bigquery-storage";
 import { readFileSync } from "node:fs";
 import { z } from "zod";
-import { BigQueryAdapter } from "../../src/sync/adapters/bigquery";
+import {
+  BigQueryAdapter,
+  bigqueryDialect,
+} from "../../src/sync/adapters/bigquery";
 import { createFirestoreSync } from "../../src/sync/create-sync";
+import {
+  zodSchemaToColumns,
+  zodTypeToLogical,
+} from "../../src/sync/schema-mapper";
+import { serializeDocument } from "../../src/sync/serializer";
 
 plugin({
   name: "raw-js-as-text-legacy-null-fallback-test",
@@ -510,5 +518,243 @@ describe("BigQueryAdapter null-fallback on legacy documents with schema mismatch
       appendSpy.mockRestore();
       closeWriterSpy.mockRestore();
     }
+  });
+
+  test("nested sub-objects containing docId (e.g. localPartner.docId) are NOT marked isPrimaryKey/NOT NULL, do not collide on columnMap/exclude, and self-heal existing REQUIRED columns", async () => {
+    const workshopSchema = z.object({
+      docId: z.string(),
+      name: z.string(),
+      localPartner: z
+        .object({
+          docId: z.string(),
+          name: z.string(),
+        })
+        .optional(),
+      billingEntity: z.object({
+        docId: z.string(),
+        siret: z.string(),
+      }),
+    });
+
+    // 1. Default mapping: ONLY root `docId` is PK; nested `localPartner__docId` & `billingEntity__docId` are non-PK
+    const colsDefault = zodSchemaToColumns(workshopSchema, bigqueryDialect, {
+      primaryKey: "docId",
+    });
+    expect(colsDefault.filter((c) => c.isPrimaryKey).map((c) => c.name)).toEqual([
+      "docId",
+    ]);
+    const partnerIdCol = colsDefault.find(
+      (c) => c.name === "localPartner__docId",
+    )!;
+    expect(partnerIdCol.isPrimaryKey).toBe(false);
+    expect(partnerIdCol.nullable).toBe(true);
+
+    const billingIdCol = colsDefault.find(
+      (c) => c.name === "billingEntity__docId",
+    )!;
+    expect(billingIdCol.isPrimaryKey).toBe(false);
+
+    // 2. With `columnMap: { docId: "workshop_id" }` and `exclude: ["name"]`:
+    //    nested `localPartner.docId` must NOT collide with `workshop_id` or overwrite PK,
+    //    and `localPartner.name` must NOT be dropped by root `exclude: ["name"]`.
+    const columnMap = { docId: "workshop_id" };
+    const exclude = ["name"];
+    const colsMapped = zodSchemaToColumns(workshopSchema, bigqueryDialect, {
+      primaryKey: "workshop_id",
+      columnMap,
+      exclude,
+    });
+    expect(colsMapped.filter((c) => c.isPrimaryKey).map((c) => c.name)).toEqual([
+      "workshop_id",
+    ]);
+    expect(colsMapped.map((c) => c.name)).toContain("localPartner__docId");
+    expect(colsMapped.map((c) => c.name)).toContain("localPartner__name");
+    expect(colsMapped.map((c) => c.name)).not.toContain("name");
+
+    const serialized = serializeDocument(
+      {
+        docId: "w-1",
+        name: "Root Workshop",
+        localPartner: { docId: "partner-99", name: "Partner Org" },
+        billingEntity: { docId: "bill-42", siret: "12345678900011" },
+      },
+      { schema: workshopSchema, columnMap, exclude },
+    );
+    expect(serialized).toEqual({
+      workshop_id: "w-1",
+      localPartner__docId: "partner-99",
+      localPartner__name: "Partner Org",
+      billingEntity__docId: "bill-42",
+      billingEntity__siret: "12345678900011",
+    });
+
+    // 3. End-to-end DDL + real JSONWriter protobuf write for workshops WITHOUT `localPartner`,
+    //    PLUS automatic `ALTER COLUMN ... DROP NOT NULL` self-healing on a previously affected table
+    const executedSql: string[] = [];
+    const tables = new Map<
+      string,
+      Array<{ name: string; type: string; mode: string }>
+    >();
+    const appendedRows: Record<string, unknown>[] = [];
+
+    const connSpy = spyOn(
+      storageMod.managedwriter.WriterClient.prototype,
+      "createStreamConnection",
+    ).mockImplementation(async () => ({
+      onSchemaUpdated: () => ({ off: () => {} }),
+      close: () => {},
+    }));
+    const closeClientSpy = spyOn(
+      storageMod.managedwriter.WriterClient.prototype,
+      "close",
+    ).mockImplementation(() => {});
+    const appendSpy = spyOn(
+      storageMod.managedwriter.JSONWriter.prototype,
+      "appendRows",
+    ).mockImplementation(function (this: any, rows: Record<string, unknown>[]) {
+      this._encoder.encodeRows(rows);
+      appendedRows.push(...rows);
+      return { getResult: async () => ({}) };
+    });
+    const closeWriterSpy = spyOn(
+      storageMod.managedwriter.JSONWriter.prototype,
+      "close",
+    ).mockImplementation(() => {});
+
+    try {
+      const fakeBigQuery = {
+        dataset: () => ({
+          table: (t: string) => ({
+            exists: async () => [tables.has(t)] as [boolean],
+            getMetadata: async () => [
+              {
+                schema: { fields: tables.get(t) ?? [] },
+                tableConstraints: { primaryKey: { columns: ["docId"] } },
+              },
+            ],
+          }),
+        }),
+        query: async ({ query }: { query: string }) => {
+          executedSql.push(query);
+          const createMatch = query.match(
+            /CREATE TABLE IF NOT EXISTS `[^.]+\.([^`]+)`/,
+          );
+          if (createMatch) {
+            tables.set(createMatch[1]!, parseFieldsFromDDL(query));
+          }
+          const dropNotNullMatch = query.match(
+            /ALTER TABLE `[^.]+\.([^`]+)` ALTER COLUMN `([^`]+)` DROP NOT NULL;/,
+          );
+          if (dropNotNullMatch) {
+            const fields = tables.get(dropNotNullMatch[1]!);
+            const col = fields?.find((f) => f.name === dropNotNullMatch[2]);
+            if (col) col.mode = "NULLABLE";
+          }
+        },
+      };
+
+      const bq = new BigQueryAdapter({
+        projectId: "proj",
+        datasetId: "sync_ds",
+        bigquery: fakeBigQuery,
+      });
+
+      // Fresh table creation: only `docId` is REQUIRED (`NOT NULL`)
+      await bq.ensureTarget({
+        targetName: "preventionWorkshops",
+        primaryKey: "docId",
+        schema: workshopSchema,
+      });
+      const createdFields = tables.get("preventionWorkshops")!;
+      expect(
+        createdFields.filter((f) => f.mode === "REQUIRED").map((f) => f.name),
+      ).toEqual(["docId"]);
+
+      // Workshop WITHOUT `localPartner` writes cleanly with 0 errors
+      await bq.upsertRows(
+        "preventionWorkshops",
+        [{ docId: "w-no-partner", name: "Atelier Solo" }],
+        "docId",
+      );
+      expect(appendedRows).toHaveLength(1);
+      expect(appendedRows[0]?.["docId"]).toBe("w-no-partner");
+
+      // Simulate an already-created table from 3.0.27 where `localPartner__docId` had `REQUIRED`
+      tables.set(
+        "invoicesPro",
+        createdFields.map((f) =>
+          f.name === "localPartner__docId" ? { ...f, mode: "REQUIRED" } : { ...f },
+        ),
+      );
+      await bq.ensureTarget({
+        targetName: "invoicesPro",
+        primaryKey: "docId",
+        schema: workshopSchema,
+      });
+      expect(executedSql).toContain(
+        "ALTER TABLE `sync_ds.invoicesPro` ALTER COLUMN `localPartner__docId` DROP NOT NULL;",
+      );
+      await bq.upsertRows(
+        "invoicesPro",
+        [{ docId: "inv-no-partner", name: "Facture Sans Partenaire" }],
+        "docId",
+      );
+      expect(appendedRows).toHaveLength(2);
+
+      await bq.close();
+    } finally {
+      connSpy.mockRestore();
+      closeClientSpy.mockRestore();
+      appendSpy.mockRestore();
+      closeWriterSpy.mockRestore();
+    }
+  });
+
+  test("maps numeric TypeScript enums to FLOAT64, digit-string enums to STRING, mixed enums & empty passthrough z.object({}) to JSON", () => {
+    enum NumericStatus {
+      Draft = 0,
+      Sent = 1,
+      Paid = 2,
+    }
+    enum StringRole {
+      Admin = "ADMIN",
+      User = "USER",
+    }
+    enum MixedEnum {
+      None = 0,
+      All = "ALL",
+    }
+
+    expect(zodTypeToLogical(z.nativeEnum(NumericStatus))).toBe("number");
+    expect(zodTypeToLogical(z.enum(NumericStatus))).toBe("number");
+    expect(zodTypeToLogical(z.nativeEnum(StringRole))).toBe("string");
+    expect(zodTypeToLogical(z.enum(["0", "1"]))).toBe("string");
+    expect(zodTypeToLogical(z.nativeEnum(MixedEnum))).toBe("json");
+
+    const schema = z.object({
+      docId: z.string(),
+      status: z.nativeEnum(NumericStatus),
+      freeform: z.object({}).passthrough(),
+    });
+
+    const cols = zodSchemaToColumns(schema, bigqueryDialect, {
+      primaryKey: "docId",
+    });
+    expect(cols.find((c) => c.name === "status")?.sqlType).toBe("FLOAT64");
+    expect(cols.find((c) => c.name === "freeform")?.sqlType).toBe("JSON");
+
+    const serialized = serializeDocument(
+      {
+        docId: "d-1",
+        status: NumericStatus.Paid,
+        freeform: { dynamicKey: 123, nested: { ok: true } },
+      },
+      { schema },
+    );
+    expect(serialized).toEqual({
+      docId: "d-1",
+      status: 2,
+      freeform: JSON.stringify({ dynamicKey: 123, nested: { ok: true } }),
+    });
   });
 });

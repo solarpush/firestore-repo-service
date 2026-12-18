@@ -300,8 +300,14 @@ export function getNativeEnumValues(
   if (s._zod?.def?.entries) return s._zod.def.entries;
   if (s.enum && typeof s.enum === "object") return s.enum;
 
-  // Zod 3: `_def.values`
-  if (s._def?.values && typeof s._def.values === "object") return s._def.values;
+  // 3. Zod 3: `_def.values` (only when it is a nativeEnum map, not a string[] array)
+  if (
+    s._def?.values &&
+    typeof s._def.values === "object" &&
+    !Array.isArray(s._def.values)
+  ) {
+    return s._def.values;
+  }
 
   return {};
 }
